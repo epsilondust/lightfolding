@@ -134,28 +134,77 @@ The network learns one local thing: how much light a short stretch of room gives
 
 ## Real-time inference
 
-Decided 2026-12-12. The model has to run in real time at inference. That means the network must cost less per frame than the cascade trace it replaces.
+Decided 2026-12-12. Revised 2026-12-13 with the first measured frame times from rung 3. The model has to run in real time at inference. That means one full update must fit in a frame budget, and the network must cost less than the cascade trace it replaces.
 
-### What one frame costs
+### What one frame costs today
 
-- Each level holds 64·n³/2^i intervals. Summed over the levels, that is about 124·n³: about 32 million intervals at 64³, and about 4 million at 32³.
-- A tiny MLP at 4–8 samples per interval would be about 260 million MLP calls per frame at 64³. That is roughly 3 TFLOP. The M2 Max peaks around 13 TFLOPS, so even perfect kernels would take about 250 ms per frame. This is why the march above has no MLP in its loop.
-- These are arithmetic estimates from the interval counts and the GPU's peak. Nothing here has been timed yet.
+Measured in plain PyTorch on the M2 Max, pass 1 only, means of 5 to 10 runs:
 
-### What makes it fit
+| | Conv net | March + merge | Real trace + merge |
+|---|---|---|---|
+| Procgen room, 32³ | 3 ms | 153 ms plain, 254 ms lobes | 245 ms |
+| Cornell, 64³ | 11 ms | 2,149 ms | 2,775 ms |
+| Hero room, 64³ | 24 ms | 3,074 ms | 3,970 ms |
 
-1. **The network builds a volume once, and the march reads it.** The conv net produces the learned per-level volume when the scene changes. The per-frame work is only the fixed-step march.
-2. **A fixed, small number of steps per interval.** The real trace marches in 0.5-voxel steps, so a level-3 interval is about 64 steps. On the learned per-level volume, every interval takes 4–8 steps. That is about 2–3× fewer samples per frame than the real trace at 64³.
-3. **Reuse work across frames.** With static geometry, density doesn't change, and only glow has to update when lights change. The upper levels change slowly. They can update every few frames, or a slice of probes at a time, while level 0 updates every frame.
-4. **One fused GPU kernel per level.** The march, the compositing and the merge run as one pass per level, in fp16, from the top level down. The intervals are never all stored at once (today's code holds about 780 MB of them). On this Mac that means a custom Metal compute kernel, because PyTorch MPS pays overhead on every operation. This holds with or without the network, since today's grid build takes about 13 s.
-5. **A cheaper per-pixel step.** The near field shoots 64 rays per pixel, which is the other large cost. Real time needs 1–4 rays per pixel with temporal accumulation, plus the existing denoise.
+One full update of the hero room is about 7 to 8 s. That covers pass 1, the bounce, pass 2 and the 256² picture. The conv net is under 1% of it. The march and the merge are almost all of it.
+
+The cascade has about 124·n³ intervals: about 32 million at 64³ and 4 million at 32³. Today's code writes every interval out to memory before the merge reads them back. The work per interval is about 8 texture reads, so the time goes into moving data rather than math.
+
+### Why the learned march alone cannot get there
+
+The real trace steps through the full-resolution scene. At level i an interval is about 4·2^i voxels long, and the level holds 64·n³/2^i intervals. So every level costs the same, about 256·n³ steps.
+
+The learned march always takes 8 samples per interval. Its cost halves at each level. Level 0 is traced exactly in both.
+
+At 64³ (5 levels) that is about 1,280·n³ steps for the trace against about 740·n³ for the march, or 1.7× fewer. The measured gain is 1.3×. At 128³ the gain would only grow to about 2×. A faster march alone cannot close a gap of 100× or more.
+
+### Main path: a per-pixel decoder in the pixel shader
+
+Decided 2026-12-13. The network runs once per visible pixel instead of once per cascade interval. The cascade does not run at runtime at all. It becomes only the training target.
+
+**Why it is cheap.** A small network per march sample is about 260 million evaluations per frame at 64³. Per pixel it is about 2 million at 1080p, and about 65 thousand at 256². A decoder of 2 to 3 layers with 32 to 64 units each, in fp16, is then about 1 to 3 ms per frame at 1080p on this Mac. The weights fit in a constant buffer, and a Metal fragment shader loops over them directly. These are estimates and are not measured yet.
+
+**How it works.**
+
+1. **When the scene changes,** the conv net reads the voxel scene and writes a 3D feature texture. This is the part rung 3 already has, at 3 to 24 ms. It runs only when a blocker moves or a light changes.
+2. **Every frame, in the pixel shader:**
+   - find the surface hit from the G-buffer;
+   - sample the feature texture at the hit point, with trilinear filtering;
+   - run the small decoder on those features, the hit position and the normal;
+   - output the light arriving at that point.
+3. **Near field.** A few exact short rays per pixel, or an exact level 0, keep contact shadows sharp. Learned light at a coarse scale tends to blur them.
+
+**What changes in training.** Rung 3 learns cascade intervals. This path needs the merged light at surface points instead, as rungs 1 and 2 learned it, but now with varying geometry. That is new training. The conv net and the rung 3 dataset's scenes carry over.
+
+**Risks.**
+
+- Shadow edges sharper than the feature volume's cell size. The exact near-field rays have to cover these.
+- The quality problems from rung 3 carry over: the darkening, and the failure on Cornell's bright light and open front.
+- The cost numbers above are not measured.
+
+This path replaces items 2 and 4 below, the screen-space probes and the learned far field. The fused kernel still matters, but now for the exact cascade and for building training data faster.
+
+### Other speed-ups
+
+These were the plan before the per-pixel decoder. They are ordered by how much each is expected to buy. All are estimates, and none is tested yet.
+
+1. **One fused GPU kernel for the march and merge.** Each interval's light stays in registers or threadgroup memory, and the merge consumes it at once. The large interval tensors disappear. About 260 million samples is a few milliseconds of GPU time on this Mac. Expected gain: 10 to 100×. The exact trace gets the same kernel, so the comparison stays fair.
+2. **Probes only where the camera can see.** Today every voxel has a level-0 probe, 262k at 64³. A picture needs light only on visible surfaces. Screen-space or surface probes cut the probe count by about 10 to 60×.
+3. **Reuse work across frames.** When one blocker moves, most of the room does not change. The upper levels change slowly. They can update every few frames, or a slice of probes at a time, while level 0 updates every frame.
+4. **A learned far field.** The network predicts merged light at the coarse levels directly, as rungs 1 and 2 did, instead of predicting intervals. The upper-level intervals then disappear entirely, and only levels 0 and 1 are traced exactly. This is where the network saves work rather than making each interval a little cheaper.
+5. **A cheaper per-pixel step.** The near field shoots 64 rays per pixel. Real time needs 1 to 4 rays per pixel with temporal accumulation, plus the existing denoise.
 
 ### Order of work
 
-- Rungs 3 and 4 prove the model's accuracy first, in PyTorch.
-- Every rung 3 and 4 report includes the frame time of the learned-volume march next to the real trace's, both in PyTorch. That shows whether the step-count savings are real before any kernel work.
-- A frame-time budget is set once rung 3 gives the first measured numbers.
-- The fused Metal kernel and the temporal reuse are a separate engineering step after the model works.
+1. **Profile.** Split the 3.1 s march plus merge at 64³ into march, merge, memory traffic and PyTorch overhead, for the exact cascade and for the learned march. This was started 2026-12-13 and is still useful, because the exact cascade still builds the training data.
+2. **Per-pixel decoder, proved in PyTorch.** Train the conv net plus decoder on rung 3 rooms against merged light at surface points. Compare its pictures and error with the rung 3 interval model and the mip.
+3. **Port the decoder to a Metal fragment shader** and measure the frame time for real.
+4. **Fused kernel for the exact cascade**, if building training data or the near field turns out to be the bottleneck.
+5. **Frame reuse** for the conv net's feature volume, if rebuilding it on every change is too slow.
+
+Target: about 30 fps while dragging a blocker in a 64³ room, then 60 fps.
+
+Quality is a separate track and is not fixed by any of this: the rung 3 darkening, and the model's failure on Cornell (a light 6× brighter than in training, and an open front).
 
 ## Rules for every rung
 
@@ -165,4 +214,4 @@ Decided 2026-12-12. The model has to run in real time at inference. That means t
 
 ## When to start
 
-Step 4 has started, and rung 0 is done. The rung 1 dataset is rebuilt with a 5³ light, and rung 1 training starts on the user's go. The step 2 field and its training code are the starting point for rung 1.
+Rungs 0 to 3 are done. Rung 4 waits for the user's go. Real-time work has started with profiling, the first item in the order of work above.
