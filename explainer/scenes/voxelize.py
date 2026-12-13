@@ -1,7 +1,7 @@
 """Voxelize a tagged .blend scene into the renderer's scene format.
 
 Run:
-    blender -b explainer/scenes/grotto.blend --python explainer/scenes/voxelize.py -- 64 explainer/scenes/grotto_64.npz
+    blender -b explainer/scenes/room.blend --python explainer/scenes/voxelize.py -- 64 explainer/scenes/room_64.npz
 
 Writes a compressed .npz with emission, sigma and albedo, each (N, N, N, 3) float32.
 It also writes eye, the scene camera's position in renderer voxel units (3,) float32.
@@ -9,7 +9,7 @@ They are indexed [x, y, z] in voxel units with y up, like scene.py.
 Blender has z up, so renderer (x, y, z) = Blender (x, z, y) divided by the voxel size.
 Blender's -y side is the renderer's front (small z), where its camera looks in.
 
-See grotto_build.py for the lf_* properties this reads.
+See scene_tags.py for the lf_* properties this reads.
 """
 
 import sys

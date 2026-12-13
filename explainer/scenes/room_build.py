@@ -9,7 +9,7 @@ Then voxelize it the same way as any tagged scene:
 The room is wide and low, with walls on the left, right and back at the domain's edges. The front stays
 open because the camera sits there. Inside are a floor, a ceiling, crossing pipes, and a staggered field of glowing pillars and short blocker
 walls. The camera sits inside the room, low and near the front. Object tags (lf_kind and the rest)
-are described in grotto_build.py.
+are described in scene_tags.py.
 """
 
 import math
@@ -22,7 +22,7 @@ import bpy
 from mathutils import Vector
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from grotto_build import mesh_object, tag  # noqa: E402
+from scene_tags import mesh_object, tag  # noqa: E402
 
 DOMAIN = 8.0
 SEED = 3
