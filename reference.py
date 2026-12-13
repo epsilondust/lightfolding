@@ -349,19 +349,20 @@ def mesh_picture(path, near, res, key, eye, smooth=True, K=16):
     return rgb.reshape(res, f, res, f, 3).mean((1, 3)).reshape(-1, 3)
 
 
-def light_grid(scene, solid, cos):
+def light_grid(scene, solid, cos, keep_traced=False):
     """The merged level 0 with one bounce: returns L0 (texels, 3, n, n, n), the bounce field, and pass 2's levels.
+    Pass 2's raw levels come back only with keep_traced, and are None otherwise.
 
     Pass 1 merges the scene's own light, and its level 0 gives the bounce. Pass 2 adds the bounce to the
     scene's own emission and merges again. The check and the brute force take that emission field as
     given, so their errors stay separate from the bounce check's.
     """
-    L = levels(scene["sigma"].shape[0])
-    traced = [trace_level(scene, i) for i in range(L)]
-    b = bounce(scene, merge(traced, scene)[0], solid, cos)
+    b = bounce(scene, cascades.exact_merge(scene)[0], solid, cos)
     lit = dict(scene, emission=scene["emission"] + b)
-    traced = [trace_level(lit, i) for i in range(L)]
-    return merge(traced, lit)[0][:, :3].contiguous(), b, traced
+    L0 = cascades.exact_merge(lit)[0][:, :3].contiguous()
+    # The fused merge never stores the raw intervals, so pass 2's are traced again only when asked for.
+    traced = [trace_level(lit, i) for i in range(levels(lit["sigma"].shape[0]))] if keep_traced else None
+    return L0, b, traced
 
 
 def check(scene, merged0, solid, probes=64):
@@ -585,9 +586,12 @@ def main():
     ap.add_argument("--denoise", action=argparse.BooleanOptionalAction, default=True,
                     help="edge-aware smoothing of the near field's irradiance, on by default")
     ap.add_argument("--torch-trace", action="store_true",
-                    help="trace the cascade with the PyTorch march, the reference, instead of the Metal kernel")
+                    help="trace and merge the cascade in plain PyTorch, the reference, instead of the Metal kernels")
+    ap.add_argument("--unfused-merge", action="store_true",
+                    help="trace with the Metal kernel, but merge in PyTorch, with the raw intervals stored in between")
     args = ap.parse_args()
     cascades.FUSED = not args.torch_trace
+    cascades.MERGE_FUSED = not args.unfused_merge
     if args.scene:
         scene = load_npz(args.scene, DEV)
         out = os.path.join("out", os.path.splitext(os.path.basename(args.scene))[0])
@@ -602,8 +606,8 @@ def main():
     # The light grid is most of a run, and it changes only with the scene or the method, so it is cached.
     # Everything downstream reads only level 0's radiance and the bounce field.
     # The key hashes the scene, the method's parameters, and the code that builds the grid.
-    # The trace path is in the key too. The two agree to float rounding, but --torch-trace should really run the reference.
-    key = hashlib.sha256(f"{RES0} {INTERVAL0} {levels(n)} {STEP} fused={cascades.FUSED}".encode())
+    # The trace and merge paths are in the key too. They agree to float rounding, but each flag should really run its path.
+    key = hashlib.sha256(f"{RES0} {INTERVAL0} {levels(n)} {STEP} fused={cascades.FUSED} merge_fused={cascades.MERGE_FUSED}".encode())
     for t in (scene["emission"], scene["sigma"], scene["albedo"]):
         key.update(t.cpu().numpy().tobytes())
     key.update((inspect.getsource(cascades) + inspect.getsource(bounce) + inspect.getsource(light_grid)).encode())
@@ -624,7 +628,7 @@ def main():
         L0, b = grid["L0"].to(DEV), grid["bounce"].to(DEV)
         print("light grid: loaded from cache")
     else:
-        L0, b, traced = timed("light grid", lambda: light_grid(scene, solid, cos))
+        L0, b, traced = timed("light grid", lambda: light_grid(scene, solid, cos, keep_traced=True))
         torch.save({"key": key, "L0": L0.cpu(), "bounce": b.cpu()}, gpath)
         print("light grid: built and cached")
     lit = dict(scene, emission=scene["emission"] + b)

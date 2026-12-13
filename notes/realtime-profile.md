@@ -204,5 +204,72 @@ Fusing the merge into the same kernel looks easy. The merge runs top-down, one l
 
 At 64³, one exact pass is now about 24 ms of tracing and 62 ms of merging. A full `light_grid` is 0.4 s, and the 256² picture takes about 1 s more, mostly in the near field. The 30 fps target needs about 33 ms for everything, so after a fused merge the near field and the bounce become the next things to look at.
 
+## Step 3 done: the merge fused into the trace kernel
+
+The exact cascade now runs as one Metal kernel per level, from the top level down. Each thread traces its interval, as before. It then reads the merged level above, pools the 4 child directions, interpolates over the 8 parent probes with the same solid-probe masking, and composites with the per-channel transmittance. It writes merged[i] directly. The raw intervals are never stored.
+
+### Code
+
+- **`cascades.merged_fused(scene)`** returns the same list of merged levels as `merge([trace_level(...)], scene)`. The top level uses the plain `trace` kernel. Every level below uses the new `trace_merge` kernel. Both kernels share one Metal march function, so they trace identically.
+- **`cascades.exact_merge(scene)`** is what the exact cascade calls. It picks one of three paths:
+  - fused trace and merge: the default on MPS;
+  - fused trace, then the PyTorch `merge()`: when `cascades.MERGE_FUSED` is False;
+  - plain PyTorch trace and merge: when `cascades.FUSED` is False, or on CPU.
+- **Callers.** `reference.light_grid` uses `exact_merge` for both passes, and so does `train_rung3.cascade`. Dataset building goes through `light_grid`, so it uses the fused path too.
+- **Rung 3 training is unchanged.** It still backpropagates through the PyTorch `merge()` on predicted intervals. The fused kernels have no autograd and are used only for the exact cascade.
+- **Raw intervals are still available where needed.**
+  - `light_grid(..., keep_traced=True)` also returns pass 2's raw levels, traced with the trace kernel. reference.py asks for them, because `reference.pt` stores them. Other callers get None and skip the extra trace.
+  - `train_rung3.cascade` traces the raw pass-1 levels separately, for the stored interval subsets. Its merged light comes from `exact_merge`, so it still matches `light_grid` bit for bit.
+- **Flags in reference.py.** `--unfused-merge` selects the fused trace plus the PyTorch merge. `--torch-trace` selects plain PyTorch for both. Both choices are in the light-grid cache key.
+
+### Accuracy against the previous path (fused trace + PyTorch merge)
+
+| Scene | Largest relative difference, any level | Mean relative difference, level 0 |
+|---|---|---|
+| Hero room, 64³ | 3.0e-7 | 2.5e-8 (L), 1.4e-8 (T) |
+| Cornell, 64³ | 3.6e-7 | 1.1e-8 (L), 2.0e-8 (T) |
+| rung3 seed 0, 32³ | 1.9e-7 | 2.5e-8 (L), 1.2e-8 (T) |
+
+The top level is bit-identical, because it is the same trace. Below it, the differences are float rounding from a different summation order in the interpolation. There is no bias: the signed mean differences are 1e-8 or smaller.
+
+### Renders and checks
+
+- **PNGs.** Cornell differs from the previous path in 3 pixels and the hero room in 4, each by one 8-bit level. With `--torch-trace` both PNGs are identical to the previous path.
+- **Hero room score.** It scores 0.0689 with brightness ratio 1.0173 against the cached brute force, scored the same way as last time.
+- **Other checks.** The rung 3 smoke test passes, including `cascade()` matching `light_grid` bit for bit. The procgen self-check passes for all 4 families.
+
+### Time, back to back against the previous path, twice
+
+The first timing run overlapped with another session's GPU job, and its numbers were up to 2 times off. The numbers below come from a rerun after that job finished. The two rounds agree to within 2%.
+
+| Level | 64³ previous: trace + merge, ms | 64³ fused, ms | 32³ previous: trace + merge, ms | 32³ fused, ms |
+|---|---|---|---|---|
+| 0 | 6.4 + 20.8 = 27.3 | 10.5 | 1.6 + 3.0 = 4.6 | 2.5 |
+| 1 | 5.9 + 11.6 = 17.5 | 8.6 | 1.5 + 3.3 = 4.9 | 2.1 |
+| 2 | 5.4 + 12.7 = 18.1 | 7.4 | 1.5 + 4.7 = 6.2 | 1.9 |
+| 3 | 4.5 + 18.0 = 22.5 | 5.9 | 1.2 | 1.2 |
+| 4 | 2.7 | 2.6 | | |
+
+| | Previous, ms | Fused, ms | Speedup |
+|---|---|---|---|
+| One pass, 64³ | 86 | 33.6 | 2.6× |
+| One pass, 32³ | 15.4 | 6.5 | 2.4× |
+| Whole `light_grid`, 64³ (two passes and the bounce) | 183 | 76 | 2.4× |
+| Whole `light_grid`, 32³ | 33–36 | 14.8 | 2.3× |
+
+Since the start of this profile, one exact pass at 64³ has gone from 2,351 ms to 34 ms, which is 70 times faster. The whole `light_grid` has gone from about 3.3 s to 76 ms.
+
+The `light_grid` times in reference.py's own printout are a bit higher, at 0.27 to 0.65 s. They come from a single cold call that includes compiling the Metal library, and in reference.py also re-tracing pass 2's raw levels for `reference.pt`.
+
+### Where the time goes now
+
+- **The fused level costs about 1.5 to 2 times the plain trace.** For example, level 0 takes 10.5 ms against 6.4 ms. The extra work is reading 8 parent probes times 4 child directions times 6 channels, which is 192 reads per thread.
+- **The obvious next step** is to pool the 4 child directions once per parent probe, in a small pass after each level is merged. That would cut each thread's reads by 4 times. I have not tried it.
+- **The bounce and the two passes** now total about 76 ms at 64³. A 30 fps frame has 33 ms for everything.
+
+### A side effect
+
+`train.py` neural field checkpoints are tied to the light-grid key, which changed with each of these steps. A `reference.py --field` run will refuse an old checkpoint until `train.py` is rerun. That was already true after the pooling fix.
+
 Nothing was committed.
 

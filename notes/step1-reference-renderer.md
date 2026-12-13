@@ -715,14 +715,24 @@ Mean irradiance on -z faces went from 0.015 to 0.66. There are no error numbers 
 - **room_64 is unaffected.** Its eye is inside the grid, so `t_start` is 0 and `p` equals the eye exactly. The re-rendered out/room_64/cascade.png is bit-identical to the old one, and it still scores 0.0689 against its cached truth, with brightness ratio 1.017. Its dark pillar fronts also appear in its brute-force picture, so they are real shadow.
 - **The rung 1 to 3 datasets and models are unaffected.** The light grids never use `camera_hits`. The rung scripts use only its `hit` and `hit_idx` outputs, which did not change. The procgen eye is inside the grid as well, so `build_dataset.py` pictures are unchanged too.
 
-## Fused Metal trace kernel and the --torch-trace flag (Dec 13)
+## Fused Metal kernels: the trace, then the trace and merge together (Dec 13)
 
 The cascade trace now runs as one Metal kernel per level on MPS, through `torch.mps.compile_shader`. The PyTorch march stays in the code as the reference. The full numbers are in `realtime-profile.md`.
 
 ### How to choose the path
 
-- **In code.** `cascades.trace_level(scene, level, fused=None)` uses the kernel when `fused` is True, and the PyTorch march when it is False. By default it follows `cascades.FUSED`, which is True. It uses the kernel only for MPS tensors, so CPU runs always use the PyTorch march.
-- **In reference.py.** `--torch-trace` runs the whole renderer with the PyTorch march. The light-grid cache key includes this choice, so the flag always rebuilds the grid with the path it names.
+The exact cascade has three paths. All three agree to float rounding.
+
+| Path | How to select it | What it does |
+|---|---|---|
+| Fused trace and merge | default on MPS | One `trace_merge` kernel per level, from the top down. Each thread traces its interval and folds in the merged level above. The raw intervals are never stored. |
+| Fused trace, PyTorch merge | `cascades.MERGE_FUSED = False`, or `reference.py --unfused-merge` | The trace kernel writes each level's raw intervals, and `merge()` combines them. |
+| Plain PyTorch | `cascades.FUSED = False`, or `reference.py --torch-trace` | The original `march()` and `merge()`. It is the reference, and the only path on CPU. |
+
+- **In code.** `cascades.exact_merge(scene)` returns the merged levels by whichever path the flags pick. `light_grid` and `train_rung3.cascade` call it. `cascades.trace_level(scene, level, fused=None)` still returns one level's raw intervals, by the trace kernel or by the PyTorch march.
+- **Raw intervals.** `light_grid(..., keep_traced=True)` also returns pass 2's raw levels. reference.py asks for them because `reference.pt` stores them. The rung 3 builder traces its raw pass-1 levels with `trace_level`.
+- **Rung 3 training** backpropagates through the PyTorch `merge()` on predicted intervals. That path is unchanged, because the kernels have no autograd.
+- **Cache key.** The light-grid cache key includes both flags, so each flag rebuilds the grid with the path it names.
 
 ### What the kernel does
 
@@ -736,9 +746,16 @@ One GPU thread traces one interval. It takes the same steps as `march()` (the sa
 
 ### Speed
 
-- The trace is 52 to 104 times faster per level at 64³, and 25 times faster at 32³.
-- One pass of trace plus merge at 64³ takes 85 ms, against 1,550 ms with the PyTorch march.
-- `light_grid` (two passes and the bounce) takes 0.40 s, against 3.3 s.
+- **The trace kernel** is 52 to 104 times faster per level at 64³, and 25 times faster at 32³.
+- **With the merge fused in**, one pass at 64³ takes 34 ms, against 86 ms with the PyTorch merge and 1,550 ms with plain PyTorch.
+- **`light_grid`** (two passes and the bounce) takes 76 ms when warm, against 183 ms with the PyTorch merge and about 3.3 s with plain PyTorch.
+
+### Checks of the fused merge
+
+- **Merged light.** It agrees with the fused trace plus the PyTorch merge to at most 3.6e-7 relative, with no bias.
+- **PNGs.** They differ from that path in 3 to 4 pixels, by one 8-bit level.
+- **Hero room score.** It still scores 0.0689 against its cached truth.
+- **Other checks.** The rung 3 smoke test and the procgen self-check pass.
 
 ### The merge pooling change, the same day
 

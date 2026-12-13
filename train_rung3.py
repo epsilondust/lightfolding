@@ -29,7 +29,7 @@ from PIL import Image
 
 import procgen
 from build_dataset import SHARD, render, sync
-from cascades import INTERVAL0, RES0, directions, levels, merge, trace_level
+from cascades import INTERVAL0, RES0, directions, exact_merge, levels, merge, trace_level
 from reference import DEV, bounce, camera_hits, light_grid, tonemap, weights
 from scene import SOLID, cornell_box, load_npz
 
@@ -41,11 +41,13 @@ SUBSET = 32768  # stored real intervals per level and room, for the auxiliary lo
 def cascade(scene, solid, cos):
     """The real cascade, as light_grid runs it, keeping pass 1: (pass-1 intervals, pass-1 L0, final L0, bounce)."""
     L = levels(scene["sigma"].shape[0])
+    # The raw pass-1 intervals are traced on their own for the stored subset. The merged light comes from
+    # exact_merge, as in light_grid, so the two agree bit for bit.
     traced = [trace_level(scene, i) for i in range(L)]
-    m1 = merge(traced, scene)[0]
+    m1 = exact_merge(scene)[0]
     b = bounce(scene, m1, solid, cos)
     lit = dict(scene, emission=scene["emission"] + b)
-    return traced, m1[:, :3], merge([trace_level(lit, i) for i in range(L)], lit)[0][:, :3], b
+    return traced, m1[:, :3], exact_merge(lit)[0][:, :3], b
 
 
 def sample_grid(n, level):
