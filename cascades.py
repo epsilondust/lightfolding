@@ -90,7 +90,80 @@ def march(scene, a, b):
     return torch.cat([L, T], -1)
 
 
-def trace_level(scene, level):
+# One GPU thread per interval. It marches the interval exactly as march() does, with the same step count,
+# sample points and per-channel transmittance, but keeps L and T in registers and writes only the result.
+# The PyTorch march writes a full-size temporary for every step of every interval instead.
+TRACE_METAL = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void trace(device const float* sigma [[buffer(0)]],
+                  device const float* emission [[buffer(1)]],
+                  device const float* dirs [[buffer(2)]],
+                  device float* out [[buffer(3)]],
+                  device const int* ip [[buffer(4)]],
+                  device const float* fp [[buffer(5)]],
+                  uint gid [[thread_position_in_grid]]) {
+    // ip: grid size n, probes per axis X, directions D, steps, probe spacing. fp: interval start t0 and end t1.
+    int n = ip[0], X = ip[1], D = ip[2], steps = ip[3], s = ip[4];
+    uint P = uint(X * X * X);
+    if (gid >= uint(D) * P) return;
+    // Consecutive threads take consecutive probes of one direction, so the writes are contiguous.
+    uint d = gid / P, p = gid % P;
+    float3 o = (float3(int(p) / (X * X), (int(p) / X) % X, int(p) % X) + 0.5f) * float(s);
+    float3 dir = float3(dirs[3 * d], dirs[3 * d + 1], dirs[3 * d + 2]);
+    float3 a = o + fp[0] * dir;
+    float3 seg = (o + fp[1] * dir) - a;
+    float dt = length(seg) / float(steps);
+    float3 L = float3(0.0f), T = float3(1.0f);
+    for (int k = 0; k < steps; k++) {
+        int3 i = int3(floor(a + ((float(k) + 0.5f) / float(steps)) * seg));
+        // Outside the grid is empty, so it changes nothing.
+        if (any(i < 0) || any(i >= n)) continue;
+        int f = ((i.x * n + i.y) * n + i.z) * 3;
+        float3 alpha = 1.0f - exp(-float3(sigma[f], sigma[f + 1], sigma[f + 2]) * dt);
+        L += T * alpha * float3(emission[f], emission[f + 1], emission[f + 2]);
+        T = T * (1.0f - alpha);
+    }
+    out[(d * 6 + 0) * P + p] = L.x;
+    out[(d * 6 + 1) * P + p] = L.y;
+    out[(d * 6 + 2) * P + p] = L.z;
+    out[(d * 6 + 3) * P + p] = T.x;
+    out[(d * 6 + 4) * P + p] = T.y;
+    out[(d * 6 + 5) * P + p] = T.z;
+}
+"""
+_TRACE_LIB = None
+# trace_level uses the Metal kernel on MPS unless this is False. The PyTorch march stays as the reference.
+FUSED = True
+
+
+def trace_level_fused(scene, level):
+    """trace_level as one Metal kernel launch: the same (D, 6, X, X, X) result, without the temporaries."""
+    global _TRACE_LIB
+    if _TRACE_LIB is None:
+        _TRACE_LIB = torch.mps.compile_shader(TRACE_METAL)
+    sigma, emission = scene["sigma"].contiguous(), scene["emission"].contiguous()
+    n, device = sigma.shape[0], sigma.device
+    s, X = 2**level, n >> level
+    dirs = directions(RES0 << level, device).contiguous()
+    D = len(dirs)
+    t0, t1 = INTERVAL0 * (2**level - 1), INTERVAL0 * (2 ** (level + 1) - 1)
+    # Every interval of a level has the same length, so the step count matches march()'s.
+    steps = max(1, math.ceil((t1 - t0) / STEP - 1e-4))
+    out = torch.empty(D, 6, X, X, X, device=device)
+    ip = torch.tensor([n, X, D, steps, s], dtype=torch.int32, device=device)
+    fp = torch.tensor([t0, t1], dtype=torch.float32, device=device)
+    _TRACE_LIB.trace(sigma, emission, dirs, out, ip, fp, threads=D * X**3)
+    return out
+
+
+def trace_level(scene, level, fused=None):
+    """Trace every interval of a level: (D, 6, X, X, X). fused picks the Metal kernel or the PyTorch march.
+    By default it follows FUSED, and the kernel is used only on MPS."""
+    if fused is None:
+        fused = FUSED and scene["sigma"].device.type == "mps"
+    if fused:
+        return trace_level_fused(scene, level)
     n = scene["sigma"].shape[0]
     device = scene["sigma"].device
     s, X = 2**level, n >> level
@@ -120,7 +193,9 @@ def merge(traced, scene):
     for i in reversed(range(len(traced) - 1)):
         R, s, Xu = RES0 << i, 2 ** (i + 1), traced[i + 1].shape[-1]
         # Pool the 4 child directions (2u+a, 2v+b) into their parent (u, v).
-        up = merged[i + 1].reshape(R, 2, R, 2, 6, Xu, Xu, Xu).mean((1, 3)).reshape(R * R, 6, Xu, Xu, Xu)
+        # Summing the 4 slices is about 250 times faster on MPS than .mean((1, 3)) over the two strided axes.
+        x = merged[i + 1].reshape(R, 2, R, 2, -1)
+        up = (((x[:, 0, :, 0] + x[:, 0, :, 1]) + (x[:, 1, :, 0] + x[:, 1, :, 1])) * 0.25).reshape(R * R, 6, Xu, Xu, Xu)
         # Upper probes whose center voxel is opaque get zero weight, and the rest are renormalized.
         # Translucent voxels stay valid, because light does pass through them.
         c = torch.arange(Xu, device=sigma.device) * s + s // 2

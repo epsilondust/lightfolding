@@ -584,7 +584,10 @@ def main():
     ap.add_argument("--field", help="neural field checkpoint from train.py, used for the lighting in place of light_grid.pt")
     ap.add_argument("--denoise", action=argparse.BooleanOptionalAction, default=True,
                     help="edge-aware smoothing of the near field's irradiance, on by default")
+    ap.add_argument("--torch-trace", action="store_true",
+                    help="trace the cascade with the PyTorch march, the reference, instead of the Metal kernel")
     args = ap.parse_args()
+    cascades.FUSED = not args.torch_trace
     if args.scene:
         scene = load_npz(args.scene, DEV)
         out = os.path.join("out", os.path.splitext(os.path.basename(args.scene))[0])
@@ -599,7 +602,8 @@ def main():
     # The light grid is most of a run, and it changes only with the scene or the method, so it is cached.
     # Everything downstream reads only level 0's radiance and the bounce field.
     # The key hashes the scene, the method's parameters, and the code that builds the grid.
-    key = hashlib.sha256(f"{RES0} {INTERVAL0} {levels(n)} {STEP}".encode())
+    # The trace path is in the key too. The two agree to float rounding, but --torch-trace should really run the reference.
+    key = hashlib.sha256(f"{RES0} {INTERVAL0} {levels(n)} {STEP} fused={cascades.FUSED}".encode())
     for t in (scene["emission"], scene["sigma"], scene["albedo"]):
         key.update(t.cpu().numpy().tobytes())
     key.update((inspect.getsource(cascades) + inspect.getsource(bounce) + inspect.getsource(light_grid)).encode())

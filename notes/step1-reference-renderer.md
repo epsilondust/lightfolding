@@ -714,3 +714,35 @@ Mean irradiance on -z faces went from 0.015 to 0.66. There are no error numbers 
 
 - **room_64 is unaffected.** Its eye is inside the grid, so `t_start` is 0 and `p` equals the eye exactly. The re-rendered out/room_64/cascade.png is bit-identical to the old one, and it still scores 0.0689 against its cached truth, with brightness ratio 1.017. Its dark pillar fronts also appear in its brute-force picture, so they are real shadow.
 - **The rung 1 to 3 datasets and models are unaffected.** The light grids never use `camera_hits`. The rung scripts use only its `hit` and `hit_idx` outputs, which did not change. The procgen eye is inside the grid as well, so `build_dataset.py` pictures are unchanged too.
+
+## Fused Metal trace kernel and the --torch-trace flag (Dec 13)
+
+The cascade trace now runs as one Metal kernel per level on MPS, through `torch.mps.compile_shader`. The PyTorch march stays in the code as the reference. The full numbers are in `realtime-profile.md`.
+
+### How to choose the path
+
+- **In code.** `cascades.trace_level(scene, level, fused=None)` uses the kernel when `fused` is True, and the PyTorch march when it is False. By default it follows `cascades.FUSED`, which is True. It uses the kernel only for MPS tensors, so CPU runs always use the PyTorch march.
+- **In reference.py.** `--torch-trace` runs the whole renderer with the PyTorch march. The light-grid cache key includes this choice, so the flag always rebuilds the grid with the path it names.
+
+### What the kernel does
+
+One GPU thread traces one interval. It takes the same steps as `march()` (the same STEP = 0.5 voxel step count, the same sample points at the middle of each step) and the same per-channel Beer-Lambert transmittance. Outside the grid counts as empty. It keeps L and T in registers and writes only (r, g, b, Tr, Tg, Tb) into the usual (D, 6, X, X, X) layout.
+
+### Checks
+
+- **Bit-identical intervals at every level** for the hero room and a 32³ procgen room. In Cornell's translucent glass, T differs by at most 1.8e-7, with no bias.
+- **Bit-identical PNGs** for Cornell and the hero room with either path. The room scores 0.0689 against its cached truth, brightness 1.0173, as before.
+- **The rung 3 smoke test passes.** Autograd still flows through the merge, and `cascade()` still matches `light_grid` bit for bit.
+
+### Speed
+
+- The trace is 52 to 104 times faster per level at 64³, and 25 times faster at 32³.
+- One pass of trace plus merge at 64³ takes 85 ms, against 1,550 ms with the PyTorch march.
+- `light_grid` (two passes and the bounce) takes 0.40 s, against 3.3 s.
+
+### The merge pooling change, the same day
+
+`cascades.merge` now pools the 4 child directions as a sum of 4 slices. Before, it used `.mean((1, 3))`, which was very slow on MPS. This took the merge from 852 ms to 62 ms at 64³. The merged light changed only by float rounding, at most 1.9e-7 relative.
+
+One side effect: the brute-force cache key hashes the bounce field, which changed by about 1e-7. So the cached truths for Cornell and the hero room no longer match, and `reference.py` prints no error numbers until the next `--truth` run.
+
