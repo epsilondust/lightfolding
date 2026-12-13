@@ -325,3 +325,118 @@ The merged light is bit-identical, so nothing goes stale in substance. But the l
 
 Nothing was committed.
 
+
+## Step 5 done: a fused Metal kernel for the near field, and code_grid on the GPU (Dec 13)
+
+This is the first part of step 2 in "Per-pixel decoder: data and training strategy" (`notes/step4-general-model-plan.md`). The profile behind it is in `notes/decoder-training-profile.md`. That profile found that the near field was 78 ms of a 32³ room's 110 ms target, and that `code_grid` was another 14 ms.
+
+### Code
+
+All of it is in `reference.py`.
+
+**`NEAR_METAL`** is a kernel with one thread per surface point. The thread traces its K rays one after another and keeps the running irradiance and variance in registers. Only the result is written. Each ray does the same steps as the PyTorch path:
+
+1. It draws a stratified cosine direction, in the same tangent frame and with the same per-point turn as `cosine_rays`.
+2. It walks the code grid with Amanatides-Woo out to INTERVAL0, skipping the start voxel, as `first_hit` does.
+3. On a hit, it reads the palette plus the bounce, interpolated as `NearField.bounce_at` does (border padding, divided by the mask's weight).
+4. On a miss, it runs `far_light`: 8 probe corners masked by `valid`, each with 4 octahedral texels and the mirrored-edge rule.
+
+The thread then writes the mean, and the variance of the mean from Welford's running sum. It works on the fine occupancy grids too (k > 1), as the mesh picture uses them.
+
+**Random numbers.** The rays come from a PCG hash of the point index and the seed, not from torch's generator. So the kernel's rays differ from the PyTorch path's, and the two can only agree statistically. My first version mixed the seed and the point index with one multiply, and its seed-to-seed spread came out a little high. Hashing the seed, then the point index with it, brought the spread in line with PyTorch's.
+
+**The switch.** `NearField.irradiance` uses the kernel on MPS unless `reference.NEAR_FUSED` is False. The PyTorch path stays as the reference. `reference.py --torch-near` selects it, in the style of `--torch-trace` and `--unfused-merge`. `train_decoder.py` and `build_dataset.render` pick up the kernel automatically.
+
+**One layout change.** `NearField.bounce` is now made contiguous, because the kernel reads it as a flat buffer. The PyTorch path's results are unchanged: `--torch-near` reproduces the old PNGs bit for bit.
+
+**`code_grid`** now calls `torch.unique` on the GPU tensor, with no copy to the CPU and back. On MPS, `torch.unique(dim=0, return_inverse=True)` gives the same sorted palette and the same inverse indices as on the CPU.
+
+### Accuracy of the kernel
+
+The check script is `check_near.py`. It samples 32,768 random surface points per scene (8,192 on the fine grid). Everything is compared against a PyTorch reference at 256 rays per point.
+
+**Per point, at 256 rays.** The kernel's error against the reference matches a second PyTorch run with another seed. So the kernel's per-point scatter is pure noise, of the same size as PyTorch's.
+
+| Scene | Kernel against the reference | Second PyTorch run against the reference |
+|---|---|---|
+| 32³ rung 3 room (seed 224) | 0.0129 | 0.0129 |
+| Cornell 64³ | 0.0346 | 0.0350 |
+| Hero room 64³ | 0.0192 | 0.0191 |
+| Hero room, 512³ occupancy grid (k = 8) | 0.0182 | 0.0183 |
+
+**Mean irradiance over all points, against the reference mean.**
+
+| Scene | Kernel 9 rays | PyTorch 9 rays | Kernel 36 rays | PyTorch 36 rays | Kernel 256 rays |
+|---|---|---|---|---|---|
+| 32³ room | 1.0011 | 0.9996 | 1.0002 | 0.9994 | 1.0000 |
+| Cornell | 0.9998 | 1.0057 | 0.9991 | 1.0012 | 1.0003 |
+| Hero room | 0.9990 | 1.0019 | 0.9992 | 1.0000 | 0.9999 |
+| Hero room, fine grid | 1.0005 | 0.9993 | 1.0011 | 0.9998 | 1.0000 |
+
+**By region.** The same ratios were also computed by how enclosed a point is (no near-field hit, some hits, over half of the rays hitting) and by each of the 6 normal directions. At 256 rays, every region of every scene is within 0.14% of the reference. At 36 rays, every region with more than 1,000 points is within 0.5%. That is the same scatter PyTorch shows at 36 rays.
+
+The full table is printed by `uv run python check_near.py`.
+
+**Noise or bias at low ray counts.** One early run showed the kernel at 0.9967 against PyTorch's 1.0019 at 9 rays, on the hero room. To check it, I repeated both paths over 20 seeds on the same points:
+
+- the kernel averaged 0.9997, with a spread of 0.0016 between seeds;
+- PyTorch averaged 0.9997, with a spread of 0.0012.
+
+So that gap was noise, and neither path has a bias.
+
+**Variance estimate.** At 36 rays, the kernel's mean variance is within 0.5% of PyTorch's on every scene, so the denoiser gets the same weights.
+
+### Renders
+
+I ran `reference.py` on Cornell and the hero room with the kernel, then with `--torch-near`. Both light grids loaded from cache.
+
+- **`--torch-near`** reproduces the previous PNGs bit for bit.
+- **The kernel** changes pixels by noise: 1.3 levels on average on Cornell and 0.6 on the hero room, out of 255, with at most 18. The PNG brightness ratio is 0.993 on Cornell and 0.999 on the hero room.
+
+The PNG brightness moves because the exposure is set from the 99th percentile of noisy pixels, and that percentile moves 0.3% to 0.6% with the seed. The linear irradiance at the picture's pixels shows no bias. At 64 rays, over 8 seeds against a 1,024-ray PyTorch reference:
+
+- Cornell: the kernel ranges from 0.9994 to 1.0003, and PyTorch from 0.9993 to 1.0005;
+- the hero room: the kernel ranges from 0.9990 to 1.0004, and PyTorch from 0.9998 to 1.0007.
+
+The out/cascade.png and out/room_64/cascade.png files on disk are now the kernel's.
+
+### Other checks
+
+- The rung 3 smoke test passes. `cascade()` still matches `light_grid` bit for bit.
+- The procgen self-check passes for all 4 families.
+- **code_grid:** the old and new versions give an identical code grid and palette on 66 scenes: 8 seeds of every procgen family at 32³ and 64³, plus Cornell and the hero room.
+
+### Time, back to back with the PyTorch path, twice
+
+These are at 32,768 points, means of 5 runs after a warm-up.
+
+| Rays | 32³ PyTorch | 32³ kernel | 64³ PyTorch | 64³ kernel |
+|---|---|---|---|---|
+| 9 | 23.6 ms | 0.95–1.0 ms (25–31×) | 23.6 ms | 1.2 ms (19–20×) |
+| 16 | 36.0 ms | 1.3 ms (27×) | 37.9–38.5 ms | 1.7–1.8 ms (22×) |
+| 36 | 77.4–77.9 ms | 2.4 ms (32×) | 82.3–82.5 ms | 3.3 ms (25×) |
+
+The first run's 9-ray number at 32³ came out at 1.9 ms. It came down to 1.0 ms on the two later runs, so it was probably a warm-up outlier.
+
+| `code_grid` | Before | After |
+|---|---|---|
+| 32³ | 13.7–16 ms | 0.6–1.0 ms |
+| 64³ | 104–126 ms | 2.4 ms |
+
+### What a room's target costs now
+
+These are from `profile_decoder.py`, rerun after both changes.
+
+| | 32³ before | 32³ now | 64³ before | 64³ now |
+|---|---|---|---|---|
+| `Room()`: light grid, near-field setup, faces | 30.9 ms | 17.4 ms | 195.7 ms | 85.7 ms |
+| Near field, 32,768 points at 36 rays | 78.0 ms | 2.4 ms | 82.7 ms | 3.3 ms |
+| Near field, 32,768 points at 9 rays | 23.4 ms | 1.0 ms | 24.1 ms | 1.2 ms |
+| procgen | 2.3 ms | 2.4 ms | 3.7 ms | 4.2 ms |
+| **One room's target, 36 rays** | **about 111 ms** | **about 22 ms** | **about 282 ms** | **about 93 ms** |
+
+The light grid is now most of a room's target: about 20 ms of the 22 at 32³, and 77 ms of the 93 at 64³. In a short training test at 32,768 points per step and 9 rays per target, targets took about 13% of the time, down from 43% in the first run.
+
+### Caches
+
+Nothing goes stale. The light-grid key hashes `cascades.py`, `bounce` and `light_grid`, none of which changed. The brute-force key hashes the lit emission and the camera, which are unchanged too.

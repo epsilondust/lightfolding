@@ -210,10 +210,170 @@ def far_light(L0f, valid, N, x, d):
 def code_grid(sigma, emission):
     """One byte per voxel: 0 is empty, and 1 + j is opaque with direct emission palette[j]."""
     opaque = (sigma >= SOLID).all(-1)
-    palette, inv = torch.unique(emission.reshape(-1, 3).cpu(), dim=0, return_inverse=True)
+    # The palette is found on the GPU. On the CPU, the round trip cost 13 ms at 32^3 and 107 ms at 64^3.
+    palette, inv = torch.unique(emission.reshape(-1, 3), dim=0, return_inverse=True)
     assert len(palette) < 255, "too many emission colors for one byte"
-    code = torch.where(opaque, 1 + inv.reshape(opaque.shape).to(DEV), 0).to(torch.uint8)
-    return code, palette.to(DEV)
+    code = torch.where(opaque, 1 + inv.reshape(opaque.shape), 0).to(torch.uint8)
+    return code, palette
+
+
+# One GPU thread per surface point. It traces the point's K rays one after another, keeping the running
+# irradiance and variance in registers, and writes only the result. The PyTorch path below writes full tensors
+# for every ray at every step of the walk instead. The kernel draws its rays from a hash, not from torch's
+# generator, so its rays differ from the PyTorch path's, and the two agree only statistically.
+NEAR_METAL = """
+#include <metal_stdlib>
+using namespace metal;
+
+// PCG hash: a well-mixed 32-bit value from a 32-bit state. Each draw advances the thread's own state.
+static float rand01(thread uint& s) {
+    s = s * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return float((w >> 22u) ^ w) * 2.3283064e-10f;
+}
+
+static uint pcg(uint v) {
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+static float sgn(float x) { return x >= 0.0f ? 1.0f : -1.0f; }
+
+// ip: coarse size n, fine size nf, fine voxels per coarse voxel k, rays K, strata per axis s, RES0, seed.
+// fp: start offset eps, INTERVAL0.
+kernel void near_field(device const float* o [[buffer(0)]],
+                       device const float* nrm [[buffer(1)]],
+                       device const uchar* code [[buffer(2)]],
+                       device const float* palette [[buffer(3)]],
+                       device const float* bounce [[buffer(4)]],
+                       device const float* L0f [[buffer(5)]],
+                       device const float* valid [[buffer(6)]],
+                       device float* E [[buffer(7)]],
+                       device float* var [[buffer(8)]],
+                       device const int* ip [[buffer(9)]],
+                       device const float* fp [[buffer(10)]],
+                       uint gid [[thread_position_in_grid]]) {
+    int n = ip[0], nf = ip[1], k = ip[2], K = ip[3], s = ip[4], R = ip[5];
+    float eps = fp[0], len = fp[1];
+    float3 nr = float3(nrm[3 * gid], nrm[3 * gid + 1], nrm[3 * gid + 2]);
+    float3 a = float3(o[3 * gid], o[3 * gid + 1], o[3 * gid + 2]) + eps * nr;
+    // The tangent frame of cosine_rays.
+    float3 helper = abs(nr.x) < 0.9f ? float3(1, 0, 0) : float3(0, 1, 0);
+    float3 t = normalize(cross(nr, helper));
+    float3 b = cross(nr, t);
+    // Hashing the seed, then the point index with it, keeps different points' and seeds' streams uncorrelated.
+    uint st = pcg(gid + pcg(uint(ip[6])));
+    // A random turn per point keeps neighboring points' strata from lining up, as in cosine_rays.
+    float turn = rand01(st);
+    float3 sum = float3(0.0f);
+    float mean = 0.0f, m2 = 0.0f;
+    for (int j = 0; j < K; j++) {
+        // Stratified cosine-distributed direction: points uniform on the disk, lifted onto the hemisphere.
+        float u1 = (float(j / s) + rand01(st)) / float(s);
+        float phi = 2.0f * M_PI_F * ((float(j % s) + rand01(st)) / float(s) + turn);
+        float r = sqrt(u1);
+        float3 d = r * cos(phi) * t + r * sin(phi) * b + sqrt(max(1.0f - u1, 0.0f)) * nr;
+
+        // Amanatides-Woo walk through the fine code grid out to INTERVAL0, as first_hit does.
+        // It steps into the next voxel first, which skips the start voxel.
+        float3 af = a * float(k);
+        int3 i = int3(floor(af));
+        int3 step = int3(d.x >= 0.0f ? 1 : -1, d.y >= 0.0f ? 1 : -1, d.z >= 0.0f ? 1 : -1);
+        float3 tmax = (float3(i) + float3(step > 0) - af) / d;
+        float3 tdelta = 1.0f / abs(d);
+        float lenf = len * float(k);
+        int c = 0;
+        int3 hv = int3(0);
+        int walk = 3 * int(ceil(lenf)) + 3;
+        for (int q = 0; q < walk; q++) {
+            int ax = (tmax.x <= tmax.y && tmax.x <= tmax.z) ? 0 : (tmax.y <= tmax.z ? 1 : 2);
+            float tt = tmax[ax];
+            i[ax] += step[ax];
+            tmax[ax] += tdelta[ax];
+            if (tt >= lenf || any(i < 0) || any(i >= nf)) break;
+            int cc = code[(i.x * nf + i.y) * nf + i.z];
+            if (cc > 0) { c = cc; hv = i; break; }
+        }
+
+        float3 L;
+        if (c > 0) {
+            // The hit voxel's own emission plus the bounce, read as NearField.bounce_at does:
+            // trilinear over the coarse surface voxels, with border padding, divided by the mask's weight.
+            float3 x = (float3(hv) + 0.5f) / float(k);
+            float3 f = clamp(x - 0.5f, 0.0f, float(n - 1));
+            int3 i0 = int3(floor(f));
+            float3 w = f - float3(i0);
+            float4 acc = float4(0.0f);
+            for (int corner = 0; corner < 8; corner++) {
+                int3 bit = int3(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+                int3 qv = min(i0 + bit, n - 1);
+                float3 ww = select(1.0f - w, w, bit == 1);
+                float wt = ww.x * ww.y * ww.z;
+                int pf = (qv.x * n + qv.y) * n + qv.z;
+                int n3 = n * n * n;
+                acc += wt * float4(bounce[pf], bounce[n3 + pf], bounce[2 * n3 + pf], bounce[3 * n3 + pf]);
+            }
+            L = float3(palette[3 * (c - 1)], palette[3 * (c - 1) + 1], palette[3 * (c - 1) + 2]) + acc.xyz / max(acc.w, 1e-6f);
+        } else {
+            // far_light: merged level 0 at the ray's end, trilinear over the valid probes, bilinear over texels.
+            float3 x = a + len * d;
+            float3 f = clamp(x - 0.5f, 0.0f, float(n - 1));
+            int3 i0 = min(int3(floor(f)), n - 2);
+            float3 w = f - float3(i0);
+            float3 p = d / (abs(d.x) + abs(d.y) + abs(d.z));
+            float u = p.z < 0.0f ? (1.0f - abs(p.y)) * sgn(p.x) : p.x;
+            float v = p.z < 0.0f ? (1.0f - abs(p.x)) * sgn(p.y) : p.y;
+            float fu = (u + 1.0f) * 0.5f * float(R) - 0.5f, fv = (v + 1.0f) * 0.5f * float(R) - 0.5f;
+            int iu = int(floor(fu)), iv = int(floor(fv));
+            float wu = fu - float(iu), wv = fv - float(iv);
+            int tex[4];
+            float twt[4];
+            for (int ab = 0; ab < 4; ab++) {
+                int ea = ab >> 1, eb = ab & 1;
+                int tu = iu + ea, tv = iv + eb;
+                // Across an edge of the octahedral map, the neighbor is the mirrored texel along that edge.
+                if (tu < 0 || tu >= R) { tu = clamp(tu, 0, R - 1); tv = R - 1 - tv; }
+                if (tv < 0 || tv >= R) { tu = R - 1 - tu; tv = clamp(tv, 0, R - 1); }
+                tex[ab] = tv * R + tu;
+                twt[ab] = (ea ? wu : 1.0f - wu) * (eb ? wv : 1.0f - wv);
+            }
+            float3 acc = float3(0.0f);
+            float wsum = 0.0f;
+            for (int corner = 0; corner < 8; corner++) {
+                int3 bit = int3(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+                int3 qv = i0 + bit;
+                int pf = (qv.x * n + qv.y) * n + qv.z;
+                float3 ww = select(1.0f - w, w, bit == 1);
+                float ws = ww.x * ww.y * ww.z * valid[pf];
+                wsum += ws;
+                for (int ab = 0; ab < 4; ab++) {
+                    int e = (pf * R * R + tex[ab]) * 3;
+                    acc += (ws * twt[ab]) * float3(L0f[e], L0f[e + 1], L0f[e + 2]);
+                }
+            }
+            L = acc / max(wsum, 1e-6f);
+        }
+        // Cosine-distributed rays make the estimator pi times their mean radiance.
+        L *= M_PI_F;
+        sum += L;
+        // Welford's running variance of each ray's mean luminance.
+        float m = (L.x + L.y + L.z) / 3.0f;
+        float dm = m - mean;
+        mean += dm / float(j + 1);
+        m2 += dm * (m - mean);
+    }
+    float3 Em = sum / float(K);
+    E[3 * gid] = Em.x;
+    E[3 * gid + 1] = Em.y;
+    E[3 * gid + 2] = Em.z;
+    // The unbiased variance over the K rays, divided by K: the variance of the mean, as the PyTorch path gives.
+    var[gid] = K > 1 ? m2 / float(K - 1) / float(K) : 0.0f;
+}
+"""
+_NEAR_LIB = None
+# NearField.irradiance uses the Metal kernel on MPS unless this is False. The PyTorch path stays as the reference.
+NEAR_FUSED = True
 
 
 class NearField:
@@ -235,7 +395,7 @@ class NearField:
         # The bounce lives on the coarse surface voxels. It is interpolated over those voxels only, so a
         # fine hit next to a coarse cell's edge doesn't average in zeros from the solid's interior.
         vb = bounce.any(-1, keepdim=True).float()
-        self.bounce = torch.cat([bounce * vb, vb], -1).permute(3, 0, 1, 2)[None]
+        self.bounce = torch.cat([bounce * vb, vb], -1).permute(3, 0, 1, 2)[None].contiguous()
 
     def bounce_at(self, x):
         g = (x / self.n * 2 - 1).flip(-1).reshape(1, -1, 1, 1, 3)
@@ -248,6 +408,8 @@ class NearField:
         eps is the start offset along the normal, which keeps a ray from starting inside its own surface.
         Also returns the variance of each point's mean luminance (the mean of r, g, b), from its own rays.
         """
+        if NEAR_FUSED and DEV == "mps":
+            return self.irradiance_fused(o, nrm, K, eps, seed)
         g = torch.Generator(device=DEV).manual_seed(seed)
         E = torch.empty(len(o), 3, device=DEV)
         var = torch.empty(len(o), device=DEV)
@@ -263,6 +425,23 @@ class NearField:
             L = math.pi * L.reshape(-1, K, 3)
             E[idx] = L.mean(1)
             var[idx] = L.mean(-1).var(1) / K
+        return E, var
+
+    def irradiance_fused(self, o, nrm, K, eps, seed=0):
+        """irradiance as one Metal kernel launch, one thread per point. Same estimator, different random rays."""
+        global _NEAR_LIB
+        if _NEAR_LIB is None:
+            _NEAR_LIB = torch.mps.compile_shader(NEAR_METAL)
+        s = math.isqrt(K)
+        assert s * s == K, "K must be a square, for an s x s grid of strata"
+        E = torch.empty(len(o), 3, device=DEV)
+        var = torch.empty(len(o), device=DEV)
+        if len(o) == 0:
+            return E, var
+        ip = torch.tensor([self.n, self.code.shape[0], self.k, K, s, RES0, seed], dtype=torch.int32, device=DEV)
+        fp = torch.tensor([eps, INTERVAL0], dtype=torch.float32, device=DEV)
+        _NEAR_LIB.near_field(o.float().contiguous(), nrm.float().contiguous(), self.code.contiguous(), self.palette.float().contiguous(),
+                             self.bounce, self.L0f, self.valid, E, var, ip, fp, threads=len(o))
         return E, var
 
 
@@ -587,11 +766,15 @@ def main():
                     help="edge-aware smoothing of the near field's irradiance, on by default")
     ap.add_argument("--torch-trace", action="store_true",
                     help="trace and merge the cascade in plain PyTorch, the reference, instead of the Metal kernels")
+    ap.add_argument("--torch-near", action="store_true",
+                    help="trace the near field in plain PyTorch, the reference, instead of the Metal kernel")
     ap.add_argument("--unfused-merge", action="store_true",
                     help="trace with the Metal kernel, but merge in PyTorch, with the raw intervals stored in between")
     args = ap.parse_args()
     cascades.FUSED = not args.torch_trace
     cascades.MERGE_FUSED = not args.unfused_merge
+    global NEAR_FUSED
+    NEAR_FUSED = not args.torch_near
     if args.scene:
         scene = load_npz(args.scene, DEV)
         out = os.path.join("out", os.path.splitext(os.path.basename(args.scene))[0])
