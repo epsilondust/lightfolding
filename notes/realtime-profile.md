@@ -271,5 +271,57 @@ The `light_grid` times in reference.py's own printout are a bit higher, at 0.27 
 
 `train.py` neural field checkpoints are tied to the light-grid key, which changed with each of these steps. A `reference.py --field` run will refuse an old checkpoint until `train.py` is rerun. That was already true after the pooling fix.
 
+## Step 4 tried: pooling the child directions once per parent probe
+
+The idea was to cut each `trace_merge` thread's reads of the level above from 192 to 48. Before each level's kernel runs, the 4 child directions of merged[i + 1] would be pooled once per parent probe. Each thread would then read the pooled values instead of pooling its own.
+
+**Result: no gain. The code was reverted on 2026-12-13, and the current kernel is unchanged.**
+
+### Code
+
+- **The pooling runs in PyTorch.** It is the same sum of 4 slices that `merge()` uses, moved into a shared helper. There is no separate Metal kernel for it, because the PyTorch version costs only 0.3 to 1.6 ms per level.
+- **The kernel gets one switch.** `trace_merge` took a switch in `ip[5]`. When it was set, the kernel read one pre-pooled value instead of 4 children. When it was not, the kernel did what it did before.
+- **The flag.** A module flag turned the new path on. It was off by default.
+- **A small refactor.** `merge()` called the shared helper too. Its output was bit-identical to commit 09662b5.
+
+### Accuracy
+
+The pre-pooled path is **bit-identical** to the current fused path, at every level of the hero room, Cornell and a 32³ procgen room. The pooling does the same additions in the same order, only in a different place.
+
+Since the merged light is bit-identical, so are the PNGs. The hero room still scores 0.0689, with brightness 1.0173, scored the same way as before. The rung 3 smoke test passes, including `cascade()` matching `light_grid` bit for bit. The procgen self-check passes for all 4 families.
+
+### Time, back to back against the current fused path, twice
+
+No other GPU job was running.
+
+| Merge into level | 64³ current, ms | 64³ pre-pooled, ms (of it pooling) | 32³ current, ms | 32³ pre-pooled, ms (of it pooling) |
+|---|---|---|---|---|
+| 3 | 5.2–5.3 | 5.3–5.4 (0.3) | | |
+| 2 | 6.8–6.9 | 6.8–6.9 (0.5) | 1.6 | 1.6 (0.3) |
+| 1 | 7.8–7.9 | 8.2–8.4 (0.9) | 1.9 | 1.9 (0.3) |
+| 0 | 9.7–9.8 | 10.9 (1.6) | 2.3 | 2.3 (0.4) |
+
+| | Current, ms | Pre-pooled, ms | Change |
+|---|---|---|---|
+| One pass, 64³ | 31.7 | 33.4–33.6 | 5–6% slower |
+| One pass, 32³ | 6.4 | 6.5–6.6 | 2–4% slower |
+| `light_grid`, 64³ | 72.6–75.5 | 76.2 | 1–5% slower |
+| `light_grid`, 32³ | 14.8–14.9 | 14.9–15.0 | about 1% slower |
+
+### Why it did not help
+
+Without its pooling step, the pre-pooled kernel is only about 5% faster than the current one at level 0: 9.2 ms against 9.7 ms. The separate pooling then costs more than that.
+
+So the 4 times more reads cost almost nothing. Neighboring threads read the same parent probes and the same 4 children, so those reads are served from the GPU cache. The trace itself, the walk through the full-resolution scene, is most of each level's time.
+
+### Caches
+
+The merged light is bit-identical, so nothing goes stale in substance. But the light-grid key hashes the source of `cascades.py`, so these caches were rebuilt or will be:
+
+- **out/light_grid.pt and out/room_64/light_grid.pt.** Both were rebuilt once during this check, at about 0.24 s each.
+- **The `train.py` neural field checkpoints.** They are tied to the light-grid key, so `reference.py --field` will refuse them until `train.py` is rerun.
+- **The brute-force caches are unaffected.** They hash the bounce field, which is bit-identical to commit 09662b5. They are still the stale versions from the pooling fix, and they need one `--truth` run to match again.
+- **The rung 1 to 3 datasets** do not need a rebuild. Their light is bit-identical.
+
 Nothing was committed.
 
