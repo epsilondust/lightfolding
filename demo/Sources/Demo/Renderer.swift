@@ -1,4 +1,5 @@
 import Metal
+import MetalPerformanceShadersGraph
 import MetalKit
 import simd
 
@@ -74,11 +75,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     var features: [MTLTexture] = []
     var scale: Float = 1
     var encoder: Encoder?
-    var encoderMs: Double = 0
+    var encoderMs: Double = 0  // the last scene change, from request to finished GPU work
     var selected: Int?
     var camera: Camera
     var albedo: MTLTexture!
     var emission: MTLTexture!
+    let encodeQueue: MTLCommandQueue  // its own queue, so scene changes run beside the frames instead of before them
+    let stampPipeline: MTLComputePipelineState
     var gpuMs: Double = 0
     var frameMs: Double = 0
     private var lastFrame: CFTimeInterval = 0
@@ -94,6 +97,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         pipeline = try device.makeRenderPipelineState(descriptor: desc)
         desc.colorAttachments[0].pixelFormat = .rgba32Float
         floatPipeline = try device.makeRenderPipelineState(descriptor: desc)
+        stampPipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "stamp")!)
+        encodeQueue = device.makeCommandQueue()!
         self.scene = scene
         let n = Float(scene.n)
         camera = Camera(target: [n / 2, n / 3, n / 2], distance: 2.0 * n)
@@ -101,36 +106,104 @@ final class Renderer: NSObject, MTKViewDelegate {
         upload()
     }
 
-    /// Voxelize the scene and copy its grids into 3D textures. Runs only when the scene changes.
-    func upload() {
+    /// Rebuilds the room's grids and feature volume from its boxes, all on the GPU, into the back set of textures,
+    /// then swaps it to the front. With wait set it finishes before returning. Otherwise the frames keep drawing
+    /// the old front set until the new one is done. A change that arrives meanwhile is picked up once this one
+    /// finishes, from the scene as it is then, so stale drag positions are skipped.
+    func upload(wait: Bool = true) {
         let n = scene.n
-        let (e, a) = scene.voxelize()
-        func texture(_ data: [SIMD4<Float>]) -> MTLTexture {
+        if back == nil || back!.albedo.width != n { (back, albedo, emission) = (makeSet(n), nil, nil) }
+        let set = back!
+        let useEncoder = weights != nil && !featuresFromFile
+        if useEncoder && encoder?.n != n { encoder = try! Encoder(device: device, weights: weights!, n: n) }
+        // The largest emission comes from the boxes, since every emissive voxel belongs to one.
+        let newScale = scene.boxes.map { $0.emission.max() }.max() ?? 1
+        let stamped = scene.boxes  // the boxes as this set draws them, for the selection tint
+        let start = CACurrentMediaTime()
+        let cb = MPSCommandBuffer(from: encodeQueue)
+        var args = StampArgs(n: UInt32(n), count: UInt32(scene.boxes.count), writeInput: useEncoder ? 1 : 0, scale: newScale)
+        var boxes = scene.boxes.map { b in
+            GpuBox(lo: SIMD4(SIMD3<Float>(b.lo), 0), hi: SIMD4(SIMD3<Float>(b.hi), 0), albedo: SIMD4(b.albedo, 1), emission: SIMD4(b.emission, 0))
+        }
+        if boxes.isEmpty { boxes = [GpuBox()] }
+        let enc = cb.makeComputeCommandEncoder()!
+        enc.setComputePipelineState(stampPipeline)
+        enc.setBytes(&args, length: MemoryLayout<StampArgs>.stride, index: 0)
+        enc.setBytes(&boxes, length: MemoryLayout<GpuBox>.stride * boxes.count, index: 1)
+        enc.setBuffer(encoder?.inputBuffer ?? device.makeBuffer(length: 16), offset: 0, index: 2)
+        enc.setTextures([set.albedo, set.emission], range: 0..<2)
+        enc.dispatchThreads(MTLSize(width: n, height: n, depth: n), threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
+        enc.endEncoding()
+        if useEncoder { encoder!.encode(to: cb, into: set.features) }
+        // MPSGraph spreads its work over command buffers of its own, so their GPU timestamps miss most of it.
+        // The time from the request to the finished work is what a drag feels, so that is what gets reported.
+        let finish = { [unowned self] in
+            // The finished set goes to the front, and the old front becomes the next back set.
+            let old = (albedo, emission, features)
+            (albedo, emission, scale, frontBoxes) = (set.albedo, set.emission, newScale, stamped)
+            if useEncoder { features = set.features }
+            if let a = old.0, let e = old.1 {
+                back = Volume(albedo: a, emission: e, features: useEncoder && old.2.count == 16 ? old.2 : makeFeatures(n))
+            } else {
+                back = makeSet(n)  // the first build: there was no front set to reuse
+            }
+            encoderMs = (CACurrentMediaTime() - start) * 1e3
+            busy = false
+        }
+        busy = true
+        dirty = false
+        if wait {
+            cb.commit()
+            cb.waitUntilCompleted()
+            finish()
+            return
+        }
+        cb.addCompletedHandler { _ in
+            DispatchQueue.main.async {
+                finish()
+                if self.dirty { self.upload(wait: false) }
+            }
+        }
+        cb.commit()
+    }
+
+    /// For a drag: rebuild as soon as the GPU is free, from the latest scene.
+    func sceneChanged() {
+        dirty = true
+        if !busy { upload(wait: false) }
+    }
+
+    struct Volume { var albedo: MTLTexture; var emission: MTLTexture; var features: [MTLTexture] }
+    var back: Volume?
+    /// The boxes as the front set was stamped. During a drag the scene is ahead of the drawn set until the next
+    /// scene change finishes, and the tint must follow what is drawn.
+    var frontBoxes: [Box] = []
+    var busy = false, dirty = false
+
+    func makeSet(_ n: Int) -> Volume {
+        func grid() -> MTLTexture {
             let d = MTLTextureDescriptor()
             d.textureType = .type3D
             d.pixelFormat = .rgba32Float
             d.width = n; d.height = n; d.depth = n
-            d.usage = [.shaderRead]
-            let t = device.makeTexture(descriptor: d)!
-            data.withUnsafeBytes {
-                t.replace(region: MTLRegionMake3D(0, 0, 0, n, n, n), mipmapLevel: 0, slice: 0,
-                          withBytes: $0.baseAddress!, bytesPerRow: n * 16, bytesPerImage: n * n * 16)
-            }
-            return t
+            d.usage = [.shaderRead, .shaderWrite]
+            d.storageMode = .private
+            return device.makeTexture(descriptor: d)!
         }
-        albedo = texture(a)
-        emission = texture(e)
-        // With weights and no features from PyTorch, the conv net runs here on the GPU.
-        guard let w = weights, !featuresFromFile else { return }
-        if encoder?.n != n { encoder = try! Encoder(device: device, queue: queue, weights: w, n: n) }
-        if features.count != 16 {
-            features = (0..<16).map { i in
-                let size = n >> (i / 4)
-                return featureTexture(size: size, texels: [Float16](repeating: 0, count: size * size * size * 4))
-            }
+        return Volume(albedo: grid(), emission: grid(), features: makeFeatures(n))
+    }
+
+    func makeFeatures(_ n: Int) -> [MTLTexture] {
+        (0..<16).map { i in
+            let size = n >> (i / 4)
+            let d = MTLTextureDescriptor()
+            d.textureType = .type3D
+            d.pixelFormat = .rgba16Float
+            d.width = size; d.height = size; d.depth = size
+            d.usage = [.shaderRead, .shaderWrite]
+            d.storageMode = .private
+            return device.makeTexture(descriptor: d)!
         }
-        scale = e.map { max($0.x, $0.y, $0.z) }.max()!
-        encoderMs = encoder!.run(emission: e, albedo: a, scale: scale, into: features)
     }
 
     var featuresFromFile = false
@@ -173,8 +246,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     func encode(_ cb: MTLCommandBuffer, pass: MTLRenderPassDescriptor, size: CGSize, mode: Int32 = 0) {
         var u = Uniforms(camera, n: scene.n, aspect: Float(size.width / size.height), scale: scale)
         u.mode = mode
-        if let i = selected {
-            let b = scene.boxes[i]
+        if let i = selected, i < frontBoxes.count {
+            let b = frontBoxes[i]
             u.selLo = SIMD4(SIMD3<Float>(b.lo), 0)
             u.selHi = SIMD4(SIMD3<Float>(b.hi), 0)
         }
@@ -261,3 +334,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         return out
     }
 }
+
+/// Must match StampArgs in Shaders.swift.
+struct StampArgs {
+    var n: UInt32, count: UInt32, writeInput: UInt32, scale: Float
+    var wall = SIMD4<Float>(Scene.wall, 1), floor = SIMD4<Float>(Scene.floor, 1), ceiling = SIMD4<Float>(Scene.ceiling, 1)
+}
+
+struct GpuBox { var lo = SIMD4<Float>(), hi = SIMD4<Float>(), albedo = SIMD4<Float>(), emission = SIMD4<Float>() }

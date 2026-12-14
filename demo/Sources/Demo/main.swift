@@ -46,7 +46,7 @@ final class RoomView: MTKView {
                 b.lo = lo
                 b.hi = lo &+ size
                 renderer.scene.boxes[i] = b
-                renderer.upload()
+                renderer.sceneChanged()
             }
         } else if e.modifierFlags.contains(.shift) { pan(e) } else { orbit(e) }
     }
@@ -102,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self else { return }
             let r = self.renderer!
-            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   encoder %.2f ms (GPU)",
+            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   scene change %.2f ms",
                                             r.scene.n, r.frameMs, r.gpuMs, r.encoderMs)
         }
     }
@@ -163,9 +163,9 @@ if offscreen {
         r.upload()
     }
     if args.contains("--bench") {
-        // The encoder's wall time includes voxelizing on the CPU and building its input. Its GPU time is the net alone.
+        // A scene change is timed from the request to its finished GPU work: the stamp, the conv net and the packing.
         let enc = bench { r.upload(); return r.encoderMs }
-        print(String(format: "%d^3: scene change %.2f ms wall, encoder %.2f ms GPU", n, enc.wall, enc.gpu))
+        print(String(format: "%d^3: scene change %.2f ms", n, enc.gpu))
         for (w, h) in [(960, 720), (1920, 1080)] {
             let d = bench {
                 let t = r.offscreen(.bgra8Unorm, width: w, height: h, mode: 0)
@@ -174,6 +174,16 @@ if offscreen {
             }
             print(String(format: "%d^3: frame at %dx%d, %.2f ms GPU, %.2f ms wall", n, w, h, d.gpu, d.wall))
         }
+        // A frame drawn while a scene change is still running, as during a drag: it should not wait for the encoder.
+        var during: [Double] = []
+        for _ in 0..<20 {
+            r.sceneChanged()
+            let t = CACurrentMediaTime()
+            _ = r.offscreen(.bgra8Unorm, width: 1920, height: 1080, mode: 0)
+            during.append((CACurrentMediaTime() - t) * 1e3)
+            while r.busy { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.001)) }
+        }
+        print(String(format: "%d^3: frame at 1920x1080 during a scene change, %.2f ms wall", n, during.sorted()[10]))
     }
     if let p = arg("--dump-scene") {
         let (e, a) = r.scene.voxelize()

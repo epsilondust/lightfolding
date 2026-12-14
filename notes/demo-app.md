@@ -32,7 +32,7 @@ The target builds in Swift 5 language mode. Swift 6's strict concurrency checks 
 - Drag empty space to orbit.
 - Scroll to zoom.
 - Shift-drag or right-drag to pan.
-- Click a light or a blocker to select it. It turns yellow. Drag it to slide it across the floor plan, in whole voxels. The lighting updates on every step.
+- Click a light or a blocker to select it. It turns red. Drag it to slide it across the floor plan, in whole voxels. The lighting updates on every step.
 
 The top-left corner shows the frame time, the decoder pass's GPU time, and the encoder's GPU time for the last scene change.
 
@@ -93,3 +93,67 @@ These come from a release build on the M2 Max, with `--bench`. Each figure is th
 - **Frames are real time at both sizes.** A 1080p frame takes about 7 ms on the GPU, against 54 ms for the same decoder in PyTorch (`notes/decoder-training-profile.md`). Room size barely matters, since the march is short and the decoder's cost is per pixel.
 - **A scene change is fine for dragging at 32³ and sluggish at 64³.** About half of the wall time is the CPU: voxelizing and building the 9-channel input. The other half is MPSGraph's conv net.
 - **MPSGraph is 2 to 3× slower than PyTorch here.** PyTorch's conv net took 3.4 ms at 32³ and 14 ms at 64³ for level0 `one`. Writing the convolutions as Metal kernels, or voxelizing on the GPU, would be the next speedups.
+
+## Faster scene changes (Dec 13)
+
+The goal was a scene change of 20 ms or less at 64³, and a drag that feels smooth.
+
+### Profile before the change
+
+These are medians of 20 back-to-back scene changes, with a debug switch that ran the conv net in its own command buffer so it could be timed alone.
+
+| part | 32³ | 64³ |
+|---|---|---|
+| voxelize on the CPU | 0.1 ms | 0.6 ms |
+| copy grids into textures | 0.5 ms | 2.6 ms |
+| build the 9-channel encoder input on the CPU | 2.8 ms | 19.9 ms |
+| MPSGraph encode call, CPU | 1.8 ms | 1.3 ms |
+| conv net, wall time to finish | 5.0 ms | 25.8 ms |
+| `exportData` of the outputs plus packing, GPU | 7.3 ms | 41.2 ms |
+| **total** | **about 19 ms** | **about 92 ms** |
+
+The surprise was `exportData`. Copying the graph's results out of its own arrays into buffers took 41 ms at 64³, more than the conv net itself. The input loop on the CPU was the second cost. The conv net alone was about 26 ms.
+
+### What changed
+
+1. **The graph is compiled once into an `MPSGraphExecutable`** for each room size. It reads its input from, and writes its results into, `MTLBuffer`s the app owns. Nothing is exported or copied per scene change.
+2. **The boxes are stamped on the GPU.** A `stamp` kernel paints the shell and the boxes into the albedo and emission textures, and writes the conv net's input buffer directly. The CPU now only sends the box list, a few hundred bytes. The stamp takes 0.3 ms at 64³. `Scene.voxelize` stays only for `--dump-scene`.
+3. **Frames don't wait for scene changes.** The room's textures and features are double-buffered. A scene change runs on its own command queue into the back set, which is swapped to the front when it finishes. Until then, frames draw the old set. A drag only marks the scene dirty. When the running change finishes, the next one starts from the latest box positions, so stale drag positions are skipped.
+4. **The conv net runs channels-last** (NDHWC, with weights transposed to DHWIO inside the graph). It is about as fast as NCDHW (25.0 against 25.6 ms), and it lets the pack kernel read each voxel's 16 features as four `float4`s.
+
+**Tried and dropped: fp16 in the graph.** It came out no faster, at 27.6 against 25.6 ms.
+
+**Timing.** MPSGraph spreads its work over command buffers of its own, so their GPU timestamps cover only a fraction of it. Scene changes are therefore timed from the request to the finished work, which is also what a drag feels. The readout now shows that as "scene change".
+
+### After the change
+
+These are medians from `--bench` on a release build. The GPU swings between runs, so compare within a row.
+
+| | 32³ | 64³ |
+|---|---|---|
+| scene change, before | 13.7 ms | 83.4 ms |
+| scene change, after | 4.2–4.6 ms | 22–25 ms |
+| 1080p frame, alone | 8.5 ms | 11.2 ms |
+| 1080p frame, while a scene change runs | 10.5 ms | 14.2 ms |
+
+**Checks against PyTorch.** With the app's own encoder, rel L1 is 0.0004 and brightness 1.0002 at both 32³ and 64³.
+
+### What is left
+
+- **64³ misses the 20 ms target slightly, at 22 to 25 ms.** Nearly all of that is MPSGraph's conv net. PyTorch runs the same net in 14 ms on this GPU, so MPSGraph is about 1.8× slower. Custom Metal convolution kernels are the remaining lever, and they would be a larger piece of work.
+- **The frame rate no longer drops to the encoder's rate during a drag.** Frames share the GPU with the encoder, so they slow by about a quarter while it runs. They no longer wait for it.
+- **Dragging in the window has still not been tried by hand.** The bench covers the asynchronous path offscreen.
+
+## Two fixes from trying the app at 64³ (Dec 13)
+
+**Boxes floated above the floor at 64³.** `Scene.starter` doubled every position at 64³, but the shell stays one voxel thick. So a box written at y = 1 landed at y = 2, one voxel above the floor, and the pillar stopped short of the ceiling.
+
+Positions now map across the interior instead: c' = 1 + (c − 1) × (n − 2) / 30, rounded and clamped to n. Voxel 1 stays on the floor, and the 32³ ceiling at 31 lands on 63. Interior boxes come out about 2.07× their 32³ size instead of exactly 2×.
+
+A plain (c − 1) × 2 + 1 would not have worked. It maps the pillar's top at 31 to 61, which is still two voxels short. Dragging, picking and `--move` work in voxels at the room's own size, so they needed no change. A check of the 64³ grid finds no column with air at y = 1 under a solid at y = 2.
+
+**The red tint lagged the shape during a drag.** The tint came from the scene's live box positions, while the geometry came from the front texture set, which updates only when the asynchronous scene change finishes. Each set now keeps the box list it was stamped from, and the tint uses the front set's list.
+
+**Check.** The 64³ output against PyTorch is still rel L1 0.0004, brightness 1.0002.
+
+The snapshot is `out/demo/selected_64.png`: box 0 is selected, tinted red, and standing on the floor.

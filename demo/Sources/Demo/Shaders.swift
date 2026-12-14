@@ -54,6 +54,37 @@ float3 tonemap(float3 x) {
 
 struct VOut { float4 pos [[position]]; float2 uv; };
 
+// The room's grids from its boxes, one thread per voxel, as Scene.voxelize paints them on the CPU: the shell's
+// walls, then the floor and the ceiling, then each box in order. It writes the albedo (alpha 1 for solid) and
+// emission textures the frame marches through, and, when input is set, the conv net's 9-channel input as
+// [channel][x][y][z]: emission / scale, sigma / SOLID, albedo.
+struct GpuBox { float4 lo, hi, albedo, emission; };
+struct StampArgs { uint n, count, writeInput; float scale; float4 wall, floor, ceiling; };
+
+kernel void stamp(constant StampArgs& s [[buffer(0)]], constant GpuBox* boxes [[buffer(1)]], device float* input [[buffer(2)]],
+                  texture3d<float, access::write> albedo [[texture(0)]], texture3d<float, access::write> emission [[texture(1)]],
+                  uint3 g [[thread_position_in_grid]]) {
+    uint n = s.n;
+    if (any(g >= n)) return;
+    float4 a = 0, e = 0;
+    if (g.x == 0 || g.x == n - 1 || g.z == 0 || g.z == n - 1) a = s.wall;
+    if (g.y == 0) a = s.floor;
+    if (g.y == n - 1) a = s.ceiling;
+    float3 p = float3(g);
+    for (uint i = 0; i < s.count; i++) {
+        if (all(p >= boxes[i].lo.xyz) && all(p < boxes[i].hi.xyz)) { a = boxes[i].albedo; e = boxes[i].emission; }
+    }
+    albedo.write(a, g);
+    emission.write(e, g);
+    if (s.writeInput) {
+        uint m = n * n * n, v = (g.x * n + g.y) * n + g.z;
+        float3 es = e.rgb / s.scale;
+        input[v] = es.r; input[m + v] = es.g; input[2 * m + v] = es.b;
+        input[3 * m + v] = a.a; input[4 * m + v] = a.a; input[5 * m + v] = a.a;
+        input[6 * m + v] = a.r; input[7 * m + v] = a.g; input[8 * m + v] = a.b;
+    }
+}
+
 // One triangle that covers the screen.
 vertex VOut fullscreen(uint vid [[vertex_id]]) {
     float2 p = float2((vid << 1) & 2, vid & 2);
@@ -118,8 +149,8 @@ fragment float4 shade(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]], 
     if (u.mode == 2) return float4(E, 1);
     if (!h.ok) return float4(0.02, 0.02, 0.025, 1);
     float3 a = albedo.read(uint3(h.voxel)).rgb;
-    // The selected box gets a yellow tint, so it's clear what a drag will move.
-    float3 tint = all(float3(h.voxel) >= u.selLo.xyz) && all(float3(h.voxel) < u.selHi.xyz) ? float3(1.3, 1.2, 0.6) : 1;
+    // The selected box gets a red tint, so it's clear what a drag will move.
+    float3 tint = all(float3(h.voxel) >= u.selLo.xyz) && all(float3(h.voxel) < u.selHi.xyz) ? float3(1.5, 0.45, 0.4) : 1;
     float3 c;
     if (diffuse && u.lit) return float4(tonemap(tint * a * E / M_PI_F / (u.scale * 0.15)), 1);
     if (!diffuse) c = e / max(max(e.r, e.g), e.b);  // lights show their color at full brightness

@@ -18,11 +18,19 @@ struct Scene {
     static let floor = SIMD3<Float>(0.5, 0.5, 0.52)
     static let ceiling = SIMD3<Float>(0.75, 0.75, 0.75)
 
-    /// The starting room. Sizes are written for 32^3 and scale with n, as in procgen.py.
+    /// The starting room. Positions are written for 32^3 and mapped onto the room's interior at size n.
     static func starter(n: Int) -> Scene {
-        let s = Int32(n / 32)
+        // The shell stays one voxel thick at every size, so positions scale across the interior, not the grid.
+        // Voxel 1 stays on the floor, and 31, the 32^3 ceiling, lands on n - 1, the ceiling here.
+        // A plain doubling at 64^3 would lift a box off the floor by a voxel and stop a pillar short of the ceiling.
+        func map(_ c: SIMD3<Int32>) -> SIMD3<Int32> {
+            let f = Float(n - 2) / 30
+            return c.indices.reduce(into: c) { out, i in
+                out[i] = min(Int32(n), Int32((1 + Float(c[i] - 1) * f).rounded()))
+            }
+        }
         func b(_ lo: SIMD3<Int32>, _ hi: SIMD3<Int32>, _ a: SIMD3<Float>, _ e: SIMD3<Float> = .zero) -> Box {
-            Box(lo: lo &* s, hi: hi &* s, albedo: a, emission: e)
+            Box(lo: map(lo), hi: map(hi), albedo: a, emission: e)
         }
         return Scene(n: n, boxes: [
             b([4, 1, 14], [10, 12, 19], [0.55, 0.5, 0.45]),
