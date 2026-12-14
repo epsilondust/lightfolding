@@ -3,3 +3,4 @@ out/
 __pycache__/
 data/
 *.blend1
+.build/

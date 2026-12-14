@@ -387,14 +387,16 @@ class NearField:
     The room has none. Carry transmittance along the short rays when a scene with glass needs it.
     """
 
-    def __init__(self, code, palette, lit, L0, bounce):
+    def __init__(self, code, palette, lit, L0, bounce, lit_mask=None):
         self.n = lit["sigma"].shape[0]
         self.code, self.palette, self.k = code, palette, code.shape[0] // self.n
         self.L0f = L0.permute(2, 3, 4, 0, 1).reshape(-1, 3).contiguous()
         self.valid = (lit["sigma"] < SOLID).any(-1).flatten().float()
         # The bounce lives on the coarse surface voxels. It is interpolated over those voxels only, so a
         # fine hit next to a coarse cell's edge doesn't average in zeros from the solid's interior.
-        vb = bounce.any(-1, keepdim=True).float()
+        # lit_mask overrides which voxels count. One light alone reaches fewer voxels than all of them do,
+        # so near fields of single lights sum to the full one only when they share the full room's mask.
+        vb = (bounce.any(-1) if lit_mask is None else lit_mask)[..., None].float()
         self.bounce = torch.cat([bounce * vb, vb], -1).permute(3, 0, 1, 2)[None].contiguous()
 
     def bounce_at(self, x):

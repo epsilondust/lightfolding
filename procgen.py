@@ -13,6 +13,7 @@ Families, one per rung of the ladder in notes/step4-general-model-plan.md:
     rung2  the fixed layout, with each pillar randomly on or off, and a random color and brightness
     rung3  the fixed pillars with their fixed lights, plus a random set of blockers
     rung4  everything random
+    wide   everything the decoder has to read, varied: see wide()
 """
 
 import numpy as np
@@ -20,7 +21,7 @@ import torch
 
 from scene import SOLID
 
-FAMILIES = ("rung1", "rung2", "rung3", "rung4")
+FAMILIES = ("rung1", "rung2", "rung3", "rung4", "wide")
 WALL, FLOOR, CEILING = (0.6, 0.6, 0.62), (0.5, 0.5, 0.52), (0.75, 0.75, 0.75)
 BLOCK_LIGHT = (3.0, 2.1, 1.2)  # rung 1's fixed glow, the hero room's warm pillar
 # Rung 1's block side at 32^3. A 3^3 block spans about one direction texel at every level,
@@ -115,9 +116,163 @@ def room(n, pills, lights, blocks, glow_box=None, device="cpu"):
             (("emission", emission), ("sigma", sigma), ("albedo", albedo), ("eye", eye))}
 
 
+def albedo(rng, saturated):
+    """A gray from 0.3 to 0.85, or with saturated set, a strong color with its largest channel up to 0.85."""
+    if not saturated:
+        return (rng.uniform(0.3, 0.85) * rng.uniform(0.9, 1.0, 3)).round(3).tolist()
+    c = rng.uniform(0.05, 1.0, 3)
+    c[rng.integers(3)] = 1.0
+    return (c * rng.uniform(0.5, 0.85)).round(3).tolist()
+
+
+def box_in(rng, n, lo, hi, z_min):
+    """A random box [x0, y0, z0, x1, y1, z1] inside the shell with side lengths from lo to hi per axis.
+    It starts past z_min, so it stays out of the camera's end of the room."""
+    size = [int(rng.integers(a, b + 1)) for a, b in zip(lo, hi)]
+    x0 = int(rng.integers(1, n - 1 - size[0] + 1))
+    y0 = int(rng.integers(1, n - 1 - size[1] + 1))
+    z0 = int(rng.integers(z_min, n - 1 - size[2] + 1))
+    return [x0, y0, z0, x0 + size[0], y0 + size[1], z0 + size[2]]
+
+
+# Light kinds in the wide family, and how much brighter than light() each one is. A small light needs more
+# strength to matter next to a pillar, as the Cornell box's ceiling patch does.
+KINDS = {"pillar": 1.0, "box": 1.5, "wall panel": 3.0, "ceiling panel": 3.0, "hot spot": 8.0}
+
+
+def wide(rng, n):
+    """A room that varies everything the decoder must read from the scene: lights, geometry and albedo.
+
+    Lights: 1 to 6, each a pillar, a box on the floor, a thin panel set into a wall or the ceiling, or a
+    small floating hot spot, with a random color and strength. A third of the rooms have one dominant light.
+    Geometry: blockers, beams under the ceiling, thin one-voxel plates and shelves, openings in the side and
+    back walls, and a quarter of the rooms open at the front, as the Cornell box is.
+    Materials: each wall, the floor and the ceiling get their own albedo, and a fifth of them, and a third
+    of the objects, are strongly colored. Glass stays out for now.
+    Returns the scene grids and params."""
+    s = n / 32
+    S = lambda v: max(1, round(v * s))
+    sigma, emission, alb = (np.zeros((n, n, n, 3), np.float32) for _ in range(3))
+    solid = np.full(3, SOLID, np.float32)
+    zc = n // 4  # objects stay past the first quarter in z, where the camera stands
+    p = {"open_front": bool(rng.random() < 0.25)}
+    shell = [(0,), (n - 1,), (slice(None), 0), (slice(None), n - 1), (slice(None), slice(None), n - 1)]
+    if not p["open_front"]:
+        shell.append((slice(None), slice(None), 0))
+    p["shell_albedo"] = [albedo(rng, rng.random() < 0.2) for _ in shell]
+    for sl, a in zip(shell, p["shell_albedo"]):
+        sigma[sl], alb[sl] = solid, a
+
+    def put(b, a):
+        x0, y0, z0, x1, y1, z1 = b
+        sigma[x0:x1, y0:y1, z0:z1], alb[x0:x1, y0:y1, z0:z1] = solid, a
+
+    # Openings: rectangular holes through the side and back walls. Outside the room is black.
+    p["openings"] = []
+    for _ in range(int(rng.integers(0, 3))):
+        wall = int(rng.integers(3))  # 0 and 1 are the x walls, 2 the back wall
+        w, h = int(rng.integers(S(3), S(9) + 1)), int(rng.integers(S(3), S(9) + 1))
+        u, v = int(rng.integers(1 + S(2), n - 1 - S(2) - w + 1)), int(rng.integers(S(2), n - 1 - S(2) - h + 1))
+        if wall < 2:
+            u = max(u, zc)  # keep the walls beside the camera closed, so the picture isn't mostly black
+            hole = (wall * (n - 1), slice(v, v + h), slice(u, min(u + w, n - 1)))
+        else:
+            hole = (slice(u, u + w), slice(v, v + h), n - 1)
+        sigma[hole] = 0
+        alb[hole] = 0
+        p["openings"].append([wall, u, v, w, h])
+
+    # Geometry, painted before the lights so that a light is never covered.
+    p["blockers"] = []
+    for _ in range(int(rng.integers(0, 5))):
+        b = box_in(rng, n, (S(2), S(3), S(2)), (S(7), S(14), S(7)), zc)
+        b[4] = b[4] - b[1] + 1  # stand on the floor
+        b[1] = 1
+        p["blockers"].append(b + [albedo(rng, rng.random() < 0.33)])
+    p["beams"] = []
+    for _ in range(int(rng.integers(0, 3))):
+        t, y = S(int(rng.integers(1, 4))), int(rng.integers(n - S(8), n - 1))
+        c = int(rng.integers(zc, n - 1 - t))
+        b = [1, y - t, c, n - 1, y, c + t] if rng.random() < 0.5 else [c, y - t, max(zc, 1), c + t, y, n - 1]
+        p["beams"].append(b + [albedo(rng, rng.random() < 0.33)])
+    p["plates"] = []
+    for _ in range(int(rng.integers(0, 3))):
+        b = box_in(rng, n, (S(4), S(4), 1), (S(12), S(14), 1), zc)
+        b[4] = b[4] - b[1] + 1
+        b[1] = 1
+        if rng.random() < 0.5:  # turn it to face x instead of z
+            b = [b[2], b[1], max(b[0], zc), b[2] + 1, b[4], min(max(b[0], zc) + b[3] - b[0], n - 1)]
+        p["plates"].append(b + [albedo(rng, rng.random() < 0.33)])
+    p["shelves"] = []
+    for _ in range(int(rng.integers(0, 3))):
+        d, w, y = int(rng.integers(S(2), S(6) + 1)), int(rng.integers(S(4), S(12) + 1)), int(rng.integers(S(4), n - S(6)))
+        z0 = int(rng.integers(zc, n - 1 - w))
+        b = [1, y, z0, 1 + d, y + 1, z0 + w] if rng.random() < 0.5 else [n - 1 - d, y, z0, n - 1, y + 1, z0 + w]
+        p["shelves"].append(b + [albedo(rng, rng.random() < 0.33)])
+    for k in ("blockers", "beams", "plates", "shelves"):
+        for *b, a in p[k]:
+            put(b, a)
+
+    # Lights, painted last. Each gets its own color, so the emission grid tells them apart.
+    count = int(rng.integers(1, 7))
+    kinds = [str(k) for k in rng.choice(list(KINDS), count)]
+    dominant = int(rng.integers(count)) if rng.random() < 0.33 else None
+    p["lights"] = []
+    c = np.arange(n) + 0.5
+    X, Z = np.meshgrid(c, c, indexing="ij")
+    for i, kind in enumerate(kinds):
+        glow = np.array(light(rng)) * KINDS[kind] * (rng.uniform(3, 6) if i == dominant else 1)
+        m = np.zeros((n, n, n), bool)
+        if kind == "pillar":
+            (cx, cz, r), = pillars(rng, n, 1) or [[n / 2, n / 2, 1.5 * s]]
+            xs, zs = np.nonzero((X - cx) ** 2 + (Z - cz) ** 2 <= r * r)
+            m[xs, 1:n - 1, zs] = True
+            where = [cx, cz, r]
+        elif kind == "box":
+            b = box_in(rng, n, (S(2), S(2), S(2)), (S(5), S(6), S(5)), zc)
+            b[4], b[1] = b[4] - b[1] + 1, 1
+            m[b[0]:b[3], b[1]:b[4], b[2]:b[5]] = True
+            where = b
+        elif kind == "hot spot":
+            k = S(3)
+            x0, y0, z0 = int(rng.integers(2, n - 2 - k)), int(rng.integers(n // 2, n - 2 - k)), int(rng.integers(zc, n - 2 - k))
+            m[x0:x0 + k, y0:y0 + k, z0:z0 + k] = True
+            where = [x0, y0, z0, k]
+        else:
+            # A panel is a patch of the shell itself, so it adds no geometry inside the room.
+            w, h = int(rng.integers(S(3), S(10) + 1)), int(rng.integers(S(3), S(10) + 1))
+            u, v = int(rng.integers(1, n - 1 - w)), int(rng.integers(max(1, zc if kind == "ceiling panel" else 1), n - 1 - h))
+            if kind == "ceiling panel":
+                m[u:u + w, n - 1, v:v + h] = True
+                where = ["ceiling", u, v, w, h]
+            else:
+                wall = int(rng.integers(3))
+                y0 = int(rng.integers(S(2), n - 1 - h))
+                if wall < 2:
+                    m[wall * (n - 1), y0:y0 + h, max(u, zc):min(max(u, zc) + w, n - 1)] = True
+                else:
+                    m[u:u + w, y0:y0 + h, n - 1] = True
+                where = ["wall", wall, u, y0, w, h]
+        sigma[m], emission[m], alb[m] = solid, glow, 0.7
+        p["lights"].append({"kind": kind, "at": where, "glow": glow.round(3).tolist()})
+    p["dominant"] = dominant
+    return sigma, emission, alb, p
+
+
+def held_combination(params):
+    """True for the pairing kept out of training to test generalization: a ceiling panel in a room open at the front."""
+    return bool(params.get("open_front")) and any(l["kind"] == "ceiling panel" for l in params.get("lights", ()))
+
+
 def generate(family, seed, n=32, device="cpu"):
     assert family in FAMILIES, family
     rng = np.random.default_rng([FAMILIES.index(family), seed])
+    if family == "wide":
+        sigma, emission, albedo_, params = wide(rng, n)
+        eye = np.array([n / 2, n / 3, 1.2], np.float32)
+        scene = {k: torch.from_numpy(v).to(device) for k, v in
+                 (("emission", emission), ("sigma", sigma), ("albedo", albedo_), ("eye", eye))}
+        return scene, {"family": family, "seed": seed, "n": n} | params
     fixed_pills, fixed_lights, fixed_blocks = layout(n)
     params, glow_box = {"family": family, "seed": seed, "n": n}, None
     if family == "rung1":
@@ -149,10 +304,15 @@ if __name__ == "__main__":
     # Self-check: every family generates, deterministically, with no light in a wall and the eye in air.
     for fam in FAMILIES:
         for seed in range(50):
-            a, p = generate(fam, seed)
-            b, _ = generate(fam, seed)
+            n = 64 if fam == "wide" and seed % 5 == 0 else 32
+            a, p = generate(fam, seed, n)
+            b, _ = generate(fam, seed, n)
             assert all(torch.equal(a[k], b[k]) for k in a), "not deterministic"
             e = a["eye"].long()
             assert (a["sigma"][e[0], e[1], e[2]] == 0).all(), "eye inside geometry"
             assert (a["emission"].sum(-1) > 0).any(), "no light"
+            if fam == "wide":
+                # Each light has its own color, so the decoder's training can tell them apart by emission.
+                colors = torch.unique(a["emission"].reshape(-1, 3), dim=0)
+                assert len(colors) == len(p["lights"]) + 1, "a light was covered or two share a color"
         print(fam, "ok, last params:", p)

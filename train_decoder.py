@@ -2,16 +2,25 @@
 
 Run:
     uv run python train_decoder.py overfit             # train on one room, as a gate
-    uv run python train_decoder.py train --minutes 30  # train on rooms generated on the fly, then evaluate
+    uv run python train_decoder.py train --minutes 60 --level0 one  # train on a pool of rooms, then evaluate
+    uv run python train_decoder.py contact             # 24 wide rooms by the exact cascade, to check by eye
+    uv run python train_decoder.py check               # self-check of per-light targets and symmetry
     uv run python train_decoder.py eval                # evaluate a saved checkpoint again
     uv run python train_decoder.py train --loss l1     # the first run's relative L1 loss instead of relative L2
     uv run python train_decoder.py compare --tags "" _x   # checkpoints side by side on held-out rooms
+    uv run python train_decoder.py train --level0 one  # a cheaper level 0; see Decoder
 
 This follows "Main path: a per-pixel decoder in the pixel shader" in notes/step4-general-model-plan.md.
 The encoder is rung 3's pyramid conv net. It writes a feature volume per level, at that level's probe spacing.
 The decoder reads each level's features trilinearly at a surface point, adds the normal and the point's offset
 inside its voxel, and outputs the irradiance there. The target is what reference.py's picture shades with:
 the near field's irradiance after the bounce, with the merged level 0 beyond INTERVAL0.
+
+Training rooms come from a mix: procgen's wide family for 80% and rungs 2 to 4 for the rest, a fifth of them at 64^3.
+They live in a pool, each traced once per light. A step takes a pool room, gives its lights random colors and
+strengths, turns it by one of the 8 symmetries about the vertical axis, and samples fresh points. All of that needs
+no new trace, so the model sees far more lighting than there are traced rooms. Three test tiers are scored during
+training and at the end: held-out seeds, a held-out combination of features, and the Cornell box and the hero room.
 
 Training uses relative L2 by default, since the targets are noisy ray-traced estimates and L2 learns their mean.
 Evaluation is relative L1, against targets with many more rays.
@@ -29,20 +38,22 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageDraw
 
 import procgen
-from build_dataset import render, sync
+from build_dataset import picture as dataset_picture, render, sync
 from cascades import INTERVAL0
 from reference import (DEV, NORMALS, NearField, code_grid, cosine_rays, first_hit, light_grid, shade, shift,
                        tonemap, weights, camera_hits)
 from scene import SOLID, cornell_box, load_npz
-from train_rung3 import Pyramid, blockers_in_view, two_pass
+from train_rung3 import Pyramid, two_pass
 
 FAMILY, HELD, N = "rung3", 224, 32
 FEAT = 16  # features per level
 LEVELS = 4  # feature levels 0-3, at spacings 1, 2, 4 and 8 voxels
 K_TRAIN, K_EVAL = 36, 256  # near-field rays per training and per evaluation target; each must be a square
+MIX = {"wide": 0.8, "rung2": 0.2 / 3, "rung3": 0.2 / 3, "rung4": 0.2 / 3}  # families in training, by share of rooms
+BIG = 0.2  # share of training rooms at 64^3
 
 
 def surface(scene):
@@ -93,10 +104,13 @@ class Room:
 class Decoder(nn.Module):
     """The encoder writes feature volumes once per scene. decode reads them per point."""
 
-    def __init__(self, C=32, H=64):
+    def __init__(self, C=32, H=64, level0="full"):
         super().__init__()
         # Rung 3's layout: a stem, two residual blocks shared by every level, and a strided downsample.
         # The input adds albedo, since the light after the bounce depends on it.
+        # level0 picks a cheaper level 0, where the full-resolution blocks cost most of the training step:
+        # "full" runs both shared blocks, "one" only the first, and "none" neither, as in rung 3.
+        self.level0, self.nb0 = level0, {"full": 2, "one": 1, "none": 0}[level0]
         self.stem = nn.Conv3d(9, C, 3, padding=1)
         self.convs = nn.ModuleList(nn.Conv3d(C, C, 3, padding=1) for _ in range(4))
         self.down = nn.Conv3d(C, C, 2, stride=2)
@@ -107,15 +121,19 @@ class Decoder(nn.Module):
     def encode(self, scene, scale):
         x = torch.cat([scene["emission"] / scale, scene["sigma"] / SOLID, scene["albedo"]], -1).permute(3, 0, 1, 2)[None]
         h, feats = F.relu(self.stem(x)), []
-        # Level 0 runs the blocks too, unlike rung 3. Its features must see a few voxels around a point for contact shadows.
-        # A 64^3 scene still stops at level 3. Its level 3 sees the whole room already, as a 32^3 room's does.
+        # Level 0 runs the blocks too by default, unlike rung 3. Its features must see a few voxels around a point
+        # for contact shadows. A 64^3 scene still stops at level 3. Its level 3 sees the whole room already, as a 32^3 room's does.
         for i in range(LEVELS):
             if i:
                 h = F.relu(self.down(h))
-            for a, b in zip(self.convs[::2], self.convs[1::2]):
+            nb = self.nb0 if i == 0 else 2
+            for a, b in zip(self.convs[0:2 * nb:2], self.convs[1:2 * nb:2]):
                 h = h + b(F.relu(a(h)))
             feats.append(self.head(h))
         return feats
+
+    def encoder_params(self):
+        return sum(p.numel() for p in self.parameters()) - sum(p.numel() for p in self.mlp.parameters())
 
     def decode(self, feats, o, n, scale):
         g = (o / (feats[0].shape[-1]) * 2 - 1).flip(-1).reshape(1, -1, 1, 1, 3)
@@ -152,51 +170,180 @@ def train_seeds():
         s = s + 1 if s + 1 != HELD else 256
 
 
+def mix(seed, family=None):
+    """A training room for a seed: the wide family most of the time, rungs 2 to 4 for the rest, and 64^3 for a fifth.
+    Returns procgen's (scene, params)."""
+    rng = np.random.default_rng([99, seed])
+    fam = rng.choice(list(MIX), p=list(MIX.values()))
+    n = 64 if rng.random() < BIG else 32
+    return procgen.generate(family or str(fam), seed, n, DEV)
+
+
+def train_scenes():
+    """The training stream: mix() over train_seeds(), without the held-out combination."""
+    for s in train_seeds():
+        scene, p = mix(s)
+        if not procgen.held_combination(p):
+            yield scene
+
+
+class LightRoom:
+    """A room traced once per light, so its lights can take any colors and strengths without a new trace.
+
+    With geometry and albedo fixed, the light grid, the bounce and the near field are all linear in each
+    color channel of each light's emission. So the room's light for any mix is the same mix of the single-light
+    traces. Each light is traced in white at procgen's strength, and lit() scales it per channel."""
+
+    def __init__(self, scene, solid, cos):
+        self.scene, self.faces = scene, surface(scene)
+        # Each light has its own emission color, as procgen makes them. Row 0 is black, the non-emissive voxels.
+        colors, inv = torch.unique(scene["emission"].reshape(-1, 3), dim=0, return_inverse=True)
+        assert (colors[0] == 0).all() and len(colors) > 1
+        self.id, self.strength = inv.reshape(scene["sigma"].shape[:3]), colors[1:].amax(-1)
+        self.color = colors[1:] / self.strength[:, None]  # procgen's own colors, for checks
+        L0, b = [], []
+        for i, s in enumerate(self.strength.tolist()):
+            one = ((self.id == i + 1).float() * s)[..., None].expand(-1, -1, -1, 3).contiguous()
+            l, bb, _ = light_grid(dict(scene, emission=one), solid, cos)
+            L0.append(l)
+            b.append(bb)
+        self.L0, self.b = torch.stack(L0), torch.stack(b)
+        # Where any light's bounce lands: the full room's bounce mask, for every mix of positive strengths.
+        self.mask = self.b.any(-1).any(0)
+
+    def lit(self, c):
+        """The room with light i's color times strength set to c[i] (lights, 3): (scene, scale, near field)."""
+        emission = torch.cat([torch.zeros(1, 3, device=DEV), self.strength[:, None] * c])[self.id]
+        L0 = torch.einsum("lc,ltcxyz->tcxyz", c, self.L0).contiguous()
+        b = torch.einsum("lc,lxyzc->xyzc", c, self.b).contiguous()
+        scene = dict(self.scene, emission=emission)
+        lit = dict(scene, emission=emission + b)
+        return scene, emission.max().item(), NearField(*code_grid(lit["sigma"], emission), lit, L0, b, self.mask)
+
+
+def recolor(rng, count):
+    """Random colors and strengths for a room's lights, relative to procgen's strengths: per light, a color with
+    its largest channel at 1 (strongly saturated for 30% of lights) times 0.5 to 2, and in a third of the rooms
+    with several lights, one light 3 to 6 times brighter. The light is free of what procgen picked."""
+    lo = np.where(rng.random((count, 1)) < 0.3, 0.0, 0.5)
+    c = rng.uniform(lo, 1.0, (count, 3))
+    c[np.arange(count), rng.integers(3, size=count)] = 1.0
+    c *= rng.uniform(0.5, 2.0, (count, 1))
+    if count > 1 and rng.random() < 0.33:
+        c[rng.integers(count)] *= rng.uniform(3, 6)
+    return torch.tensor(c, dtype=torch.float32, device=DEV)
+
+
+def transform(k, scene, o, n):
+    """One of the 8 rotations and mirrors about the vertical axis, applied to the scene grids and to points and
+    normals in voxel units. Bit 0 mirrors x, bit 1 mirrors z, and bit 2 swaps x and z. Irradiance is unchanged
+    by it, so a target computed before the transform still holds after it.
+    The octahedral direction grid has its pole along z. So the mirrors (k < 4) are symmetries of the grid too, but
+    a swap is not, and a swapped room's carried-over target differs from a fresh trace by the grid's error."""
+    size = scene["sigma"].shape[0]
+    g = {key: scene[key] for key in ("emission", "sigma", "albedo")}
+    o, n = o.clone(), n.clone()
+    for bit, axis in ((1, 0), (2, 2)):
+        if k & bit:
+            g = {key: v.flip(axis) for key, v in g.items()}
+            o[:, axis], n[:, axis] = size - o[:, axis], -n[:, axis]
+    if k & 4:
+        g = {key: v.transpose(0, 2) for key, v in g.items()}
+        o, n = o[:, [2, 1, 0]], n[:, [2, 1, 0]]
+    return {key: v.contiguous() for key, v in g.items()}, o, n
+
+
+class Pool:
+    """Rooms traced per light, kept for many steps. Each step takes one at random, with random light colors,
+    one of the 8 symmetries and fresh points. Every refresh steps the oldest room makes way for a new one."""
+
+    def __init__(self, scenes, size, refresh, solid, cos, symmetries=8):
+        self.scenes, self.refresh, self.solid, self.cos, self.next = scenes, refresh, solid, cos, 0
+        self.symmetries = symmetries
+        t0 = time.time()
+        self.rooms = [LightRoom(next(scenes), solid, cos) for _ in range(size)]
+        sync()
+        print(f"pool of {size} rooms traced in {time.time() - t0:.1f} s, "
+              f"{sum(len(r.strength) for r in self.rooms) / size:.1f} lights per room", flush=True)
+
+    def sample(self, step, P, rays, g, rng):
+        if step and step % self.refresh == 0:
+            self.rooms[self.next] = LightRoom(next(self.scenes), self.solid, self.cos)
+            self.next = (self.next + 1) % len(self.rooms)
+        room = self.rooms[int(rng.integers(len(self.rooms)))]
+        scene, scale, near = room.lit(recolor(rng, len(room.strength)))
+        o, n = sample_faces(room.faces, P, g)
+        y = near.irradiance(o, n, rays, 1e-3, step)[0]
+        scene, o, n = transform(int(rng.integers(self.symmetries)), scene, o, n)
+        return scene, scale, o, n, y
+
+
 def loss_fn(name, p, y, scale):
     return rel_l1(p, y) if name == "l1" else rel_l2(p, y, scale)
 
 
-def train_loop(model, rooms, minutes, P, reuse, rays=K_TRAIN, loss_name="l2", log=100):
+def train_loop(model, pool, minutes, P, rays=K_TRAIN, loss_name="l2", tiers=None, log=100, check_every=1000):
     """Adam with rung 3's stable recipe: peak 5e-4, warm-up, cosine decay over elapsed time, gradients clipped.
-    rooms yields Room objects. Each room's targets are computed once for reuse steps of P points each."""
+    Every check_every steps it scores the test tiers on a few rooms each."""
     torch.manual_seed(0)
     opt = torch.optim.Adam(model.parameters(), lr=5e-4)
-    g = torch.Generator(device=DEV).manual_seed(0)
+    g, rng = torch.Generator(device=DEV).manual_seed(0), np.random.default_rng(0)
     t0, step, t_data = time.time(), 0, 0.0
     while True:
+        f = (time.time() - t0) / (60 * minutes)
+        if f >= 1:
+            sync()
+            return step, time.time() - t0, t_data
         # Wait for the queued training steps first, so their GPU time isn't counted as target time.
         sync()
         td = time.time()
-        room = next(rooms)
-        o, n = sample_faces(room.faces, P * reuse, g)
-        y = room.target(o, n, rays, seed=step)
+        scene, scale, o, n, y = pool.sample(step, P, rays, g, rng)
         sync()
         t_data += time.time() - td
-        for r in range(reuse):
-            f = (time.time() - t0) / (60 * minutes)
-            if f >= 1:
-                sync()
-                return step, time.time() - t0, t_data
-            step += 1
-            for grp in opt.param_groups:
-                grp["lr"] = 5e-4 * min(f / 0.05, 0.5 * (1 + math.cos(math.pi * f)))
-            sl = slice(r * P, (r + 1) * P)
-            p = model.decode(model.encode(room.scene, room.scale), o[sl], n[sl], room.scale)
-            loss = loss_fn(loss_name, p, y[sl], room.scale)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            if step % log == 0:
-                sync()
-                el = time.time() - t0
-                print(f"step {step}: {loss_name} loss {loss.item():.4f}, {el / step * 1e3:.0f} ms/step "
-                      f"({t_data / el:.0%} making targets), {el / 60:.1f} min", flush=True)
+        step += 1
+        for grp in opt.param_groups:
+            grp["lr"] = 5e-4 * min(f / 0.05, 0.5 * (1 + math.cos(math.pi * f)))
+        p = model.decode(model.encode(scene, scale), o, n, scale)
+        loss = loss_fn(loss_name, p, y, scale)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        if step % log == 0:
+            sync()
+            el = time.time() - t0
+            print(f"step {step}: {loss_name} loss {loss.item():.4f}, {el / step * 1e3:.0f} ms/step "
+                  f"({t_data / el:.0%} making targets), {el / 60:.1f} min", flush=True)
+        if tiers and step % check_every == 0:
+            print(f"step {step} tiers: " + ", ".join(
+                f"{name} {tier_line(*irradiance_error(model, rooms[:8], 4096))}" for name, rooms in tiers.items()), flush=True)
 
 
-def stream(seeds, solid, cos):
-    for s in seeds:
-        yield Room(procgen.generate(FAMILY, s, N, DEV)[0], solid, cos)
+def make_tiers(solid, cos):
+    """The three test tiers, as lists of (label, Room) by tier name. No room in them is ever trained on.
+    held-out seeds: the training mix on seeds 224-255. held-out combination: wide rooms with a ceiling panel
+    and an open front, a pairing training never shows. never trained: the Cornell box and the hero room."""
+    t1 = [(f"s{s}", Room(scene, solid, cos)) for s in range(HELD, 256)
+          for scene, p in [mix(s)] if not procgen.held_combination(p)]
+    t2, s = [], 1_000_000
+    while len(t2) < 16:
+        scene, p = mix(s, "wide")
+        if procgen.held_combination(p):
+            t2.append((f"s{s}", Room(scene, solid, cos)))
+        s += 1
+    cornell = cornell_box(64, DEV)
+    cornell["eye"] = torch.tensor([32.0, 32.0, -64.0], device=DEV)
+    t3 = [("cornell", Room(cornell, solid, cos)), ("room64", Room(load_npz("explainer/scenes/room_64.npz", DEV), solid, cos))]
+    return {"held-out seeds": t1, "held-out combination": t2, "never trained": t3}
+
+
+def tier_line(e, rows):
+    """Rel L1 and brightness: the decoder's summed irradiance over the target's."""
+    return f"rel L1 {e:.4f} brightness {sum(p.sum().item() for *_, p in rows) / sum(y.sum().item() for *_, y, _ in rows):.4f}"
+
+
+def tier_rooms(tiers):
+    return {name: [r for _, r in rooms] for name, rooms in tiers.items()}
 
 
 @torch.no_grad()
@@ -282,43 +429,29 @@ def timed(f, reps=10):
 
 
 @torch.no_grad()
-def evaluate(model, tag):
+def evaluate(model, tag, tiers=None):
+    """The three test tiers on all their rooms, the held-out error broken down, pictures, frame time and size."""
     solid, cos = weights()
     model.eval()
     os.makedirs("out/decoder", exist_ok=True)
-    held = [Room(procgen.generate(FAMILY, s, N, DEV)[0], solid, cos) for s in range(HELD, 256)]
-    train = [Room(procgen.generate(FAMILY, s, N, DEV)[0], solid, cos) for s in range(0, HELD, 7)]
-    e_train, _ = irradiance_error(model, train)
-    e_held, rows = irradiance_error(model, held)
-    print(f"irradiance rel L1 at surface points: train (32 rooms) {e_train:.4f}, held-out (32 rooms) {e_held:.4f}")
-    print("\n".join(breakdown(rows[:8])))
-    # Rung 3's rooms all share the same pillars and lights. Rung 4's rooms move them, which shows whether
-    # the model reads the light from the scene or has memorized where it is.
-    e4, _ = irradiance_error(model, [Room(procgen.generate("rung4", s, N, DEV)[0], solid, cos) for s in range(16)])
-    print(f"rung 4 rooms (pillars and lights moved, never trained on): irradiance rel L1 {e4:.4f}")
+    tiers = tiers or make_tiers(solid, cos)
+    for name, rooms in tiers.items():
+        e, rows = irradiance_error(model, [r for _, r in rooms])
+        print(f"{name} ({len(rooms)} rooms): irradiance {tier_line(e, rows)}")
+        if name == "held-out seeds":
+            print("\n".join(breakdown(rows[:8])))
+        elif name == "never trained":
+            for label, r in rooms:
+                print(f"  {label}: irradiance {tier_line(*irradiance_error(model, [r]))}")
 
     lobes = load_lobes()
-    shown = 0
-    for s, room in zip(range(HELD, 256), held):
-        p = procgen.generate(FAMILY, s, N, DEV)[1]
-        if blockers_in_view(room.scene, p) < 2:
-            continue
-        print(picture(model, lobes, room.scene, room, f"out/decoder/held_s{s}{tag}.png", solid, cos))
-        shown += 1
-        if shown == 2:
-            break
-
-    cornell = cornell_box(64, DEV)
-    cornell["eye"] = torch.tensor([32.0, 32.0, -64.0], device=DEV)
-    for name, scene in (("cornell", cornell), ("room64", load_npz("explainer/scenes/room_64.npz", DEV))):
-        room = Room(scene, solid, cos)
-        e, _ = irradiance_error(model, [room])
-        print(f"{name} 64^3: irradiance rel L1 at surface points {e:.4f}")
-        print(picture(model, lobes, scene, room, f"out/decoder/{name}{tag}.png", solid, cos))
+    shown = tiers["held-out seeds"][:2] + tiers["held-out combination"][:1] + tiers["never trained"]
+    for label, room in shown:
+        print(picture(model, lobes, room.scene, room, f"out/decoder/{label}{tag}.png", solid, cos))
 
     # Frame time. The conv net runs when the scene changes. The decoder runs per pixel, every frame.
-    for name, scene in (("32^3 room", held[0].scene), ("64^3 hero room", load_npz("explainer/scenes/room_64.npz", DEV))):
-        n = scene["sigma"].shape[0]
+    small = next(r for _, r in tiers["held-out seeds"] if r.scene["sigma"].shape[0] == 32)
+    for name, scene in (("32^3 room", small.scene), ("64^3 hero room", tiers["never trained"][1][1].scene)):
         feats = model.encode(scene, 1.0)
         t_enc = timed(lambda: model.encode(scene, 1.0))
         line = f"{name}: conv net {t_enc:.1f} ms once per change; decoder per frame"
@@ -332,10 +465,61 @@ def evaluate(model, tag):
             line += f", {res} {t32:.2f} ms fp32 / {t16:.2f} ms fp16"
         print(line)
     mlp, tri = model.flops()
-    nenc = sum(p.numel() for m in (model.stem, model.convs, model.down, model.head) for p in m.parameters())
+    nenc = model.encoder_params()
     nmlp = sum(p.numel() for p in model.mlp.parameters())
     print(f"decoder: {mlp} FLOPs per pixel in the MLP, plus {tri} for the trilinear reads; "
           f"parameters: encoder {nenc}, decoder MLP {nmlp} ({nmlp * 2 / 1e3:.1f} KB in fp16)")
+
+
+@torch.no_grad()
+def contact(count=24, cols=6):
+    """count wide rooms of the training mix, each rendered with the exact cascade and labeled, for a check by eye."""
+    solid, cos = weights()
+    tiles = []
+    for s in range(count):
+        scene, p = mix(s, "wide")
+        L0, b, _ = light_grid(scene, solid, cos)
+        img = Image.fromarray(dataset_picture(scene, L0, b))
+        kinds = ", ".join(sorted({l["kind"] for l in p["lights"]}))
+        text = f"s{s} {p['n']}^3 {len(p['lights'])} lights{' (dominant)' if p['dominant'] is not None else ''}" \
+               f"{', open front' if p['open_front'] else ''}\n{kinds}"
+        ImageDraw.Draw(img).multiline_text((4, 2), text, fill=(255, 255, 0))
+        tiles.append(np.asarray(img))
+    rows = [np.concatenate(tiles[i:i + cols], 1) for i in range(0, count, cols)]
+    os.makedirs("out/decoder", exist_ok=True)
+    path = "out/decoder/wide_contact_sheet.png"
+    Image.fromarray(np.concatenate(rows, 0)).save(path)
+    print(f"saved {path}")
+
+
+@torch.no_grad()
+def check(P=16384):
+    """Self-checks of the pool's two shortcuts, with no training.
+    Linearity: a room traced once per light and recolored must match a full trace of the recolored room.
+    Symmetry: a rotated room's target, carried over by transform, must match a fresh trace of the rotated room,
+    up to ray noise and the direction grid's slight asymmetry."""
+    solid, cos = weights()
+    g = torch.Generator(device=DEV).manual_seed(1)
+    seed = next(s for s in range(100) if len(mix(s, "wide")[1]["lights"]) >= 4)
+    scene = mix(seed, "wide")[0]
+    lr = LightRoom(scene, solid, cos)
+    o, n = sample_faces(lr.faces, P, g)
+    full = Room(scene, solid, cos)
+    y = full.target(o, n, K_EVAL, seed=1)
+    noise = rel_l1(full.target(o, n, K_EVAL, seed=2), y).item()
+    same = rel_l1(lr.lit(lr.color)[2].irradiance(o, n, K_EVAL, 1e-3, 1)[0], y).item()
+    c = recolor(np.random.default_rng(5), len(lr.strength))
+    s2, _, near = lr.lit(c)
+    y2 = Room(dict(scene, emission=s2["emission"]), solid, cos).target(o, n, K_EVAL, seed=1)
+    mixed = rel_l1(near.irradiance(o, n, K_EVAL, 1e-3, 1)[0], y2).item()
+    print(f"linearity, wide seed {seed} ({len(lr.strength)} lights), {P} points at {K_EVAL} rays with the same rays: "
+          f"sum of single-light traces against the full trace, procgen's colors {same:.2e}, random colors {mixed:.2e}")
+    print(f"noise floor for scale (a second {K_EVAL}-ray target against the first): {noise:.4f}")
+    for k, name in ((5, "a quarter turn"), (3, "a half turn"), (1, "a mirror")):
+        rs, ro, rn = transform(k, scene, o, n)
+        yr = Room(dict(rs, eye=scene["eye"]), solid, cos).target(ro, rn, K_EVAL, seed=1)
+        print(f"symmetry, {name}: carried-over target against a fresh trace of the turned room, rel L1 "
+              f"{rel_l1(y, yr).item():.4f}, brightness {(y.sum() / yr.sum()).item():.4f}")
 
 
 def overfit(steps, loss_name):
@@ -369,8 +553,9 @@ def overfit(steps, loss_name):
 
 
 def load(tag):
-    model = Decoder().to(DEV)
-    model.load_state_dict(torch.load(f"out/decoder/model{tag}.pt")["state"])
+    ck = torch.load(f"out/decoder/model{tag}.pt")
+    model = Decoder(level0=ck.get("level0", "full")).to(DEV)
+    model.load_state_dict(ck["state"])
     return model.eval()
 
 
@@ -421,11 +606,16 @@ def compare(tags, P=16384):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=("overfit", "train", "eval", "compare"))
+    ap.add_argument("cmd", choices=("overfit", "train", "eval", "compare", "contact", "check"))
     ap.add_argument("--steps", type=int, default=2000, help="overfit steps")
     ap.add_argument("--minutes", type=float, default=30, help="training time budget")
-    ap.add_argument("--points", type=int, default=8192, help="surface points per step")
-    ap.add_argument("--reuse", type=int, default=4, help="steps per generated room")
+    ap.add_argument("--points", type=int, default=32768, help="surface points per step")
+    ap.add_argument("--level0", choices=("full", "one", "none"), default="full",
+                    help="residual blocks at level 0: both shared blocks, only the first, or none")
+    ap.add_argument("--pool", type=int, default=24, help="rooms kept in the training pool")
+    ap.add_argument("--refresh", type=int, default=16, help="steps between replacing the pool's oldest room")
+    ap.add_argument("--symmetries", type=int, choices=(4, 8), default=8,
+                    help="8 rotations and mirrors, or only the 4 mirrors that are exact for the direction grid")
     ap.add_argument("--tag", default="")
     ap.add_argument("--rays", type=int, default=K_TRAIN, help="near-field rays per training target, a square")
     ap.add_argument("--loss", choices=("l1", "l2"), default="l2",
@@ -435,23 +625,28 @@ def main():
     if args.cmd == "compare":
         compare(args.tags)
         return
+    if args.cmd in ("contact", "check"):
+        (contact if args.cmd == "contact" else check)()
+        return
     if args.cmd == "overfit":
         overfit(args.steps, args.loss)
         return
     if args.cmd == "train":
         solid, cos = weights()
-        model = Decoder().to(DEV)
-        steps, secs, t_data = train_loop(model, stream(train_seeds(), solid, cos), args.minutes, args.points, args.reuse,
-                                         args.rays, args.loss)
+        model = Decoder(level0=args.level0).to(DEV)
+        tiers = make_tiers(solid, cos)
+        pool = Pool(train_scenes(), args.pool, args.refresh, solid, cos, args.symmetries)
+        steps, secs, t_data = train_loop(model, pool, args.minutes, args.points, args.rays, args.loss, tier_rooms(tiers))
         os.makedirs("out/decoder", exist_ok=True)
         torch.save({"state": model.state_dict(), "steps": steps, "secs": secs, "rays": args.rays, "loss": args.loss,
-                    "points": args.points}, f"out/decoder/model{args.tag}.pt")
+                    "points": args.points, "level0": args.level0, "pool": args.pool, "refresh": args.refresh,
+                    "symmetries": args.symmetries},
+                   f"out/decoder/model{args.tag}.pt")
         print(f"trained {steps} steps in {secs:.0f} s, {secs / steps * 1e3:.0f} ms/step, "
               f"{t_data / secs:.0%} of the time making targets; saved out/decoder/model{args.tag}.pt")
+        evaluate(model, args.tag, tiers)
     else:
-        model = Decoder().to(DEV)
-        model.load_state_dict(torch.load(f"out/decoder/model{args.tag}.pt")["state"])
-    evaluate(model, args.tag)
+        evaluate(load(args.tag), args.tag)
 
 
 if __name__ == "__main__":

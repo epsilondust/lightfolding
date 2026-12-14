@@ -1,0 +1,194 @@
+import AppKit
+import ImageIO
+import MetalKit
+import UniformTypeIdentifiers
+
+/// The Metal view, with the camera controls: drag to orbit, shift-drag or right-drag to pan, scroll to zoom.
+/// Clicking a light or a blocker selects it, and dragging it moves it across the floor plan.
+final class RoomView: MTKView {
+    var renderer: Renderer!
+    /// While a box is dragged: the height of the plane it slides on, and where on that plane the drag started.
+    private var grab: (y: Float, start: SIMD3<Float>, lo: SIMD3<Int32>)?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    func ray(_ e: NSEvent) -> (SIMD3<Float>, SIMD3<Float>) {
+        let p = convert(e.locationInWindow, from: nil)
+        let uv = SIMD2<Float>(Float(p.x / bounds.width) * 2 - 1, Float(p.y / bounds.height) * 2 - 1)
+        return renderer.ray(uv, aspect: Float(bounds.width / bounds.height))
+    }
+
+    override func mouseDown(with e: NSEvent) {
+        grab = nil
+        let (o, d) = ray(e)
+        guard !e.modifierFlags.contains(.shift), let (i, t) = renderer.pick(o, d) else {
+            renderer.selected = nil
+            return
+        }
+        renderer.selected = i
+        let p = o + t * d
+        grab = (p.y, p, renderer.scene.boxes[i].lo)
+    }
+
+    override func mouseDragged(with e: NSEvent) {
+        if let g = grab, let i = renderer.selected {
+            // Slide the box on the horizontal plane through the point that was grabbed, in whole voxels.
+            let (o, d) = ray(e)
+            guard abs(d.y) > 1e-4 else { return }
+            let p = o + (g.y - o.y) / d.y * d
+            var b = renderer.scene.boxes[i]
+            let size = b.hi &- b.lo
+            let n = Int32(renderer.scene.n)
+            var lo = g.lo &+ SIMD3<Int32>(Int32((p.x - g.start.x).rounded()), 0, Int32((p.z - g.start.z).rounded()))
+            lo.x = min(max(lo.x, 1), n - 1 - size.x)
+            lo.z = min(max(lo.z, 1), n - 1 - size.z)
+            if lo != b.lo {
+                b.lo = lo
+                b.hi = lo &+ size
+                renderer.scene.boxes[i] = b
+                renderer.upload()
+            }
+        } else if e.modifierFlags.contains(.shift) { pan(e) } else { orbit(e) }
+    }
+
+    override func rightMouseDragged(with e: NSEvent) { pan(e) }
+
+    override func scrollWheel(with e: NSEvent) {
+        renderer.camera.distance = max(2, renderer.camera.distance * exp(-Float(e.scrollingDeltaY) * 0.01))
+    }
+
+    func orbit(_ e: NSEvent) {
+        renderer.camera.yaw += Float(e.deltaX) * 0.01
+        renderer.camera.pitch = min(1.5, max(-1.5, renderer.camera.pitch + Float(e.deltaY) * 0.01))
+    }
+
+    func pan(_ e: NSEvent) {
+        let (_, r, u) = renderer.camera.basis
+        let k = renderer.camera.distance * 0.002
+        renderer.camera.target += (-Float(e.deltaX) * r + Float(e.deltaY) * u) * k
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var window: NSWindow!
+    var label: NSTextField!
+    var renderer: Renderer!
+    let n: Int
+
+    init(n: Int) { self.n = n }
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        let device = MTLCreateSystemDefaultDevice()!
+        let view = RoomView(frame: NSRect(x: 0, y: 0, width: 960, height: 720), device: device)
+        renderer = try! makeRenderer(device)
+        view.renderer = renderer
+        view.delegate = renderer
+        view.colorPixelFormat = .bgra8Unorm
+        view.preferredFramesPerSecond = 120
+        window = NSWindow(contentRect: view.frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                          backing: .buffered, defer: false)
+        window.title = "Lightfolding demo, \(n)^3"
+        window.contentView = view
+        label = NSTextField(labelWithString: "")
+        label.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        label.textColor = .white
+        label.frame = NSRect(x: 10, y: view.frame.height - 30, width: 600, height: 20)
+        label.autoresizingMask = [.minYMargin]
+        view.addSubview(label)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(view)
+        NSApp.activate(ignoringOtherApps: true)
+        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let r = self.renderer!
+            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   encoder %.2f ms (GPU)",
+                                            r.scene.n, r.frameMs, r.gpuMs, r.encoderMs)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+}
+
+func savePNG(_ rgba: [UInt8], width: Int, height: Int, to path: String) {
+    let provider = CGDataProvider(data: Data(rgba) as CFData)!
+    let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                        provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(dest, image, nil)
+    CGImageDestinationFinalize(dest)
+}
+
+// Usage: Demo [--n 32|64] [--weights prefix] [--features prefix] then optionally, to render offscreen and exit:
+// --snapshot out.png, --dump-scene scene.bin, --dump-hits hits.bin, --dump-E E.bin.
+let args = CommandLine.arguments
+func arg(_ name: String) -> String? { args.firstIndex(of: name).map { args[$0 + 1] } }
+let n = arg("--n").map { Int($0)! } ?? 32
+
+func makeRenderer(_ device: MTLDevice) throws -> Renderer {
+    let r = try Renderer(device: device, scene: .starter(n: n))
+    if let w = arg("--weights") { r.weights = try Weights(device: device, prefix: w) }
+    if let f = arg("--features") { try r.loadFeatures(prefix: f) }
+    r.upload()  // again, now that the weights are in: this runs the encoder
+    return r
+}
+
+func write(_ floats: [Float], _ path: String) {
+    floats.withUnsafeBytes { try! Data($0).write(to: URL(fileURLWithPath: path)) }
+    print("saved \(path)")
+}
+
+/// Median GPU and wall times over reps runs, in milliseconds, after one warm-up run.
+func bench(_ reps: Int = 20, _ f: () -> Double) -> (gpu: Double, wall: Double) {
+    _ = f()
+    var gpu: [Double] = [], wall: [Double] = []
+    for _ in 0..<reps {
+        let t = CACurrentMediaTime()
+        gpu.append(f())
+        wall.append((CACurrentMediaTime() - t) * 1e3)
+    }
+    return (gpu.sorted()[reps / 2], wall.sorted()[reps / 2])
+}
+
+let offscreen = ["--snapshot", "--dump-scene", "--dump-hits", "--dump-E", "--bench"].contains { args.contains($0) }
+if offscreen {
+    let r = try makeRenderer(MTLCreateSystemDefaultDevice()!)
+    if let m = arg("--move") {
+        // --move i,dx,dz moves box i across the floor plan, as a drag does, for checking edits offscreen.
+        let v = m.split(separator: ",").map { Int32($0)! }
+        r.scene.boxes[Int(v[0])].lo &+= [v[1], 0, v[2]]
+        r.scene.boxes[Int(v[0])].hi &+= [v[1], 0, v[2]]
+        r.selected = Int(v[0])
+        r.upload()
+    }
+    if args.contains("--bench") {
+        // The encoder's wall time includes voxelizing on the CPU and building its input. Its GPU time is the net alone.
+        let enc = bench { r.upload(); return r.encoderMs }
+        print(String(format: "%d^3: scene change %.2f ms wall, encoder %.2f ms GPU", n, enc.wall, enc.gpu))
+        for (w, h) in [(960, 720), (1920, 1080)] {
+            let d = bench {
+                let t = r.offscreen(.bgra8Unorm, width: w, height: h, mode: 0)
+                _ = t
+                return r.lastGpuMs
+            }
+            print(String(format: "%d^3: frame at %dx%d, %.2f ms GPU, %.2f ms wall", n, w, h, d.gpu, d.wall))
+        }
+    }
+    if let p = arg("--dump-scene") {
+        let (e, a) = r.scene.voxelize()
+        write((e + a).flatMap { [$0.x, $0.y, $0.z, $0.w] }, p)
+    }
+    if let p = arg("--dump-hits") { write(r.dump(mode: 1, width: 960, height: 720), p) }
+    if let p = arg("--dump-E") { write(r.dump(mode: 2, width: 960, height: 720), p) }
+    if let p = arg("--snapshot") {
+        savePNG(r.snapshot(width: 960, height: 720), width: 960, height: 720, to: p)
+        print("saved \(p)")
+    }
+} else {
+    let app = NSApplication.shared
+    let delegate = AppDelegate(n: n)
+    app.delegate = delegate
+    app.setActivationPolicy(.regular)
+    app.run()
+}

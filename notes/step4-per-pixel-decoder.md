@@ -212,3 +212,187 @@ So the floor only changes the loss in the darkest half percent of points. There,
 **Not done.** The planned loss check (runs on 9-ray targets, with each loss in turn) was dropped. One run had started and was stopped after 36 seconds. It left no checkpoint. So there is no measured comparison yet between the two losses. The first model, trained with relative L1 on 36-ray targets, scores a held-out brightness of 0.9999 overall, 1.0006 on the most enclosed points and 1.0104 on shadow edges. That is against 256-ray targets from the new kernel. So at 36 rays, the median bias was not visible on rung 3 rooms.
 
 **Also new:** `uv run python train_decoder.py compare --tags "" _x` scores several checkpoints on the same held-out points and 256-ray targets. It reports overall, enclosed and shadow-edge rel L1 and brightness, and writes cascade | model | ... pictures of s224 and s225 to `out/decoder/compare_s*.png`.
+
+## Steps 4 and 5 built: varied lights, symmetry, a room pool and the wide family (Dec 13)
+
+This follows "Per-pixel decoder: data and training strategy" in `notes/step4-general-model-plan.md`. Its goal is to stop the model from memorizing lights, so that it reads lights, geometry and albedo from the scene. Nothing was trained.
+
+### The wide family
+
+`procgen.py` has a new family, `wide`. It varies everything the decoder has to read:
+
+- **Lights.** Each room has 1 to 6 lights. Each light is a pillar, a box on the floor, a thin panel set into a wall or the ceiling, or a small floating hot spot. Colors and strengths are random. A third of the rooms have one light 3 to 6 times brighter than the rest.
+- **Light strength by kind.** Small lights get more strength, so that they still matter next to a pillar. The gain is 1× for pillars, 1.5× for boxes, 3× for panels and 8× for hot spots.
+- **Geometry.** Rooms can have blockers, beams under the ceiling, thin one-voxel plates and shelves, and up to two openings in the side and back walls. A quarter of the rooms are open at the front, as the Cornell box is.
+- **Materials.** Each wall, the floor and the ceiling get their own albedo. A fifth of these surfaces, and a third of the objects, get a strongly saturated color.
+- **Glass** stays out for now.
+
+Each light gets its own emission color, so a light can be found again from the emission grid. The procgen self-check now also covers `wide`, at 32³ and 64³. It asserts that every light is visible in the emission grid and that no two lights share a color. All five families pass.
+
+### The training mix and the room pool
+
+Training rooms come from `mix(seed)` in `train_decoder.py`. The wide family makes up 80% of the rooms, and rungs 2 to 4 share the other 20%. A fifth of the rooms are 64³.
+
+The rooms live in a pool (`--pool 24`). Each room is traced once per light, in white, at procgen's strength. Every step then does four things without tracing again:
+
+1. It picks a pool room at random.
+2. It gives each light a random color and strength (`recolor`). Each color's largest channel is 1, and 30% of lights get a strongly saturated color. Strength varies from 0.5 to 2× of procgen's. In a third of the rooms with several lights, one light is made 3 to 6× brighter.
+3. It applies one of the 8 rotations and mirrors about the vertical axis (`transform`), to the scene and to the points together.
+4. It samples 32k fresh surface points, with targets from the recolored room's near field at 36 rays.
+
+Every `--refresh 16` steps, the oldest pool room is replaced. The training stream skips seeds 224–255, and it skips every room with the held-out combination described below.
+
+**Why this works.** With geometry and albedo fixed, the light grid, the bounce and the near field are all linear in each color channel of each light. A recolored room's light grid and bounce are therefore weighted sums of the per-light traces. The near field is then built once from those sums.
+
+**One change to `reference.py`.** `NearField` takes an optional `lit_mask`, which sets the voxels that its bounce interpolation averages over. By default it is the bounce's own nonzero voxels, as before. One light alone reaches fewer voxels than all the lights together. So the per-light sums match a full trace exactly only when they share the full room's mask, which is the union of the per-light masks.
+
+**Emission normalization.** Each step's scale is the recolored room's largest emission, so the model's invariance to light strength holds as before.
+
+**Cost**, from a smoke test of the pool code, with no training:
+
+- Tracing a room into the pool takes about 210 ms on average, with 4 lights per room. A 64³ room with 6 lights takes up to 0.74 s.
+- A step's sample without a refresh takes 7–19 ms.
+- At one refresh every 16 steps, the target work should be roughly a quarter of the step time.
+- Memory: about 5.5 GB for a 24-room pool, plus 6.6 GB for the test tiers.
+
+### Three test tiers
+
+`make_tiers` builds three tiers. None of their rooms is ever trained on.
+
+- **Held-out seeds:** the training mix on seeds 224–255. That is 30 rooms once the held-out combination is removed.
+- **Held-out combination:** 16 wide rooms that have a ceiling panel and an open front. Training sees each of these features, but never the two together.
+- **Never trained:** the Cornell box and the hero room.
+
+Every 1,000 steps, training prints each tier's rel L1 on up to 8 rooms per tier at 4,096 points. The final evaluation scores every tier room at 16,384 points. It also breaks down the held-out error, makes pictures of two held-out rooms, one held-out-combination room, Cornell and the hero room, and reports frame time and parameters.
+
+### Self-check numbers
+
+`uv run python train_decoder.py check` runs these. It does not train. The room is wide seed 0, with 4 lights, and the check uses 16,384 points at 256 rays.
+
+- **Linearity.** The sum of the single-light traces matches a full trace of the combined lights to within float error. With the same rays, rel L1 is 2.6e-8 with procgen's colors and 3.1e-8 with random colors.
+- **Noise floor.** For scale, a second 256-ray target against the first gives 0.0221.
+- **Symmetry.** Each test compares a carried-over target against a fresh trace of the turned room:
+  - mirror: rel L1 0.0263, brightness 1.0062
+  - half turn: rel L1 0.0269, brightness 1.0030
+  - quarter turn: rel L1 0.0632, brightness 0.9924
+
+The mirror and the half turn match within ray noise. Both targets carry their own noise, so about 0.022 to 0.03 is the floor here.
+
+The quarter turn is off by more, because the octahedral direction grid has its pole along z. Mirrors of x and z are symmetries of that grid, but swapping x and z is not. A quarter-turned room's carried-over target therefore holds the cascade's grid error in a different orientation from a fresh trace. Brightness still agrees within 0.8%.
+
+The default keeps all 8 transforms, as the plan says. `--symmetries 4` limits training to the 4 mirrors that are exact for the grid.
+
+### Contact sheet
+
+`uv run python train_decoder.py contact` writes `out/decoder/wide_contact_sheet.png`. It shows 24 wide rooms (seeds 0–23, of which 5 are at 64³), rendered with the exact cascade and labeled with their light kinds. It needs a check by eye before any training.
+
+The camera stands at the front and looks level, so ceiling panels and hot spots are often out of view, though their light is not.
+
+### The 1-hour run (step 6), not started
+
+```
+uv run python train_decoder.py train --minutes 60 --level0 one --points 32768 --tag _wide
+```
+
+The other settings stay at their defaults: relative L2, 36 rays, a pool of 24 rooms, a refresh every 16 steps and 8 symmetries. The checkpoint goes to `out/decoder/model_wide.pt`, and the pictures go to `out/decoder/*_wide.png`.
+
+## The 1-hour wide run: results (Dec 13)
+
+The run used this command:
+
+```
+uv run python train_decoder.py train --minutes 60 --level0 one --points 32768 --symmetries 4 --tag _wide
+```
+
+It differs from the plan above in one setting. It trains on the 4 mirrors that are exact for the direction grid, not all 8 symmetries. The checkpoint is `out/decoder/model_wide.pt`, and the full log is `out/decoder/log_wide.txt`.
+
+### Summary
+
+- The model now follows the scene's lights. Cornell went from rel L1 11.8 in the first run to 0.44, and the hero room went from 0.69 to 0.26. The first run's failure, where the decoder had learned rung 3's fixed pillar lights, is gone.
+- Held-out error is about 0.21 to 0.23. That is far above the 0.023 noise floor, and far above the first run's 0.015 on rung 3 alone. The wide family is a much harder task, and one hour of training does not get close to the floor.
+- Brightness is right on held-out rooms (1.00). On the never-trained rooms it is low: Cornell 0.72 and the hero room 0.89.
+- The pictures show a clear color problem. The decoder's light is too gray. It loses much of the colored bounce from walls and the tint of colored lights.
+
+### Training
+
+- 44,147 steps in 3,600 s, at 82 ms per step. About 23% of that time went to making targets.
+- The step time held steady at 81–83 ms for most of the run. A few early stretches ran at 68–77 ms, and a few later ones at 84–91 ms. That spread may be other work on the GPU, since the coder session was active on this Mac during the run, but the log cannot tell.
+- The pool of 24 rooms traced in 2.7 s, at 3.8 lights per room.
+- Large loss spikes came only early. The logged samples (every 100th step) show loss values of 8 to 36 between steps 600 and 1,200, and none above 5 after that. Gradient clipping held them, as before.
+
+### The three test tiers over time
+
+These are the in-training checks: up to 8 rooms per tier at 4,096 points each. "Bright." is brightness, the prediction's total over the target's.
+
+| Step | Held-out seeds rel L1 | Bright. | Held-out combination rel L1 | Bright. | Cornell + hero rel L1 | Bright. |
+|---|---|---|---|---|---|---|
+| 1,000 | 0.784 | 1.19 | 0.983 | 1.34 | 0.964 | 0.65 |
+| 5,000 | 0.376 | 1.04 | 0.449 | 1.07 | 0.572 | 0.80 |
+| 10,000 | 0.324 | 0.93 | 0.325 | 0.91 | 0.516 | 0.63 |
+| 15,000 | 0.285 | 1.05 | 0.293 | 1.02 | 0.371 | 0.82 |
+| 20,000 | 0.282 | 1.09 | 0.281 | 1.06 | 0.364 | 0.82 |
+| 25,000 | 0.253 | 0.96 | 0.253 | 0.98 | 0.396 | 0.74 |
+| 30,000 | 0.254 | 1.00 | 0.252 | 1.01 | 0.329 | 0.87 |
+| 35,000 | 0.251 | 1.02 | 0.242 | 1.00 | 0.334 | 0.82 |
+| 40,000 | 0.250 | 1.03 | 0.242 | 1.02 | 0.316 | 0.84 |
+| 41,000 | 0.251 | 1.03 | 0.244 | 1.03 | 0.311 | 0.85 |
+
+The held-out tiers improve quickly until about step 25,000 and then flatten near 0.24–0.25. The never-trained tier keeps improving slowly, from about 0.36 at step 20,000 to 0.31 at the end. The learning rate follows a cosine schedule to zero over the hour, so part of the late flattening is the schedule.
+
+The held-out combination tracks the held-out seeds closely all the way. Rooms with a ceiling panel and an open front together are no harder than the rest, so the model combines features it saw apart.
+
+### Final evaluation
+
+Every tier room is scored at 16,384 points against 256-ray targets.
+
+| Tier | Rooms | Rel L1 | Brightness |
+|---|---|---|---|
+| Held-out seeds | 30 | 0.229 | 1.000 |
+| Held-out combination | 16 | 0.214 | 1.004 |
+| Never trained, both | 2 | 0.322 | 0.831 |
+| Cornell | 1 | 0.440 | 0.718 |
+| Hero room | 1 | 0.262 | 0.886 |
+| Noise floor | | 0.023 | |
+
+The held-out error is spread almost evenly over the kinds of point. By near-field hit fraction it runs from 0.24 in open regions to 0.27 in the most enclosed ones. By relative change over half a voxel it runs from 0.23 in flat regions to 0.34 at the sharpest edges. In the first run, contact and edge points were 4–8× worse than flat ones. Here they are at most 1.5× worse. The error is no longer about fine detail. It is a broad error over whole surfaces.
+
+### Pictures
+
+Each picture's tiles are cascade | decoder | rung 3 lobe model | 4× the decoder's absolute error. The rung 3 lobe model was trained only on rung 3 rooms, so its column is not a fair comparison on these rooms. It is kept because the picture code draws it.
+
+| Picture | Room | Decoder picture rel L1 | Decoder brightness |
+|---|---|---|---|
+| `out/decoder/cornell_wide.png` | Cornell | 0.452 | 0.743 |
+| `out/decoder/room64_wide.png` | Hero room | 0.291 | 0.933 |
+| `out/decoder/s224_wide.png` | Held-out seed 224 | 0.100 | 1.029 |
+| `out/decoder/s225_wide.png` | Held-out seed 225 | 0.185 | 1.038 |
+| `out/decoder/s1000003_wide.png` | Held-out combination | 0.221 | 1.146 |
+
+The 4× error tile saturates at this error level, so it shows where the error is but not how much.
+
+**The decoder's light is too gray.** In Cornell, the cascade's floor and back wall pick up a warm tint from the light and red and green bleed from the side walls. The decoder's version is a neutral gray. The hero room loses most of the warm and blue tints from its colored pillars. The held-out rooms show the same thing, for example the green tint on the wall in s225.
+
+To put a number on it, I measured the mean saturation of the lit pixels in the cascade tile and the decoder tile. Saturation here is (max − min) / max per pixel.
+
+| Room | Cascade | Decoder |
+|---|---|---|
+| Cornell | 0.392 | 0.213 |
+| Hero room | 0.211 | 0.144 |
+| s224 | 0.091 | 0.070 |
+| s225 | 0.208 | 0.162 |
+| s1000003 | 0.158 | 0.102 |
+
+The decoder keeps only 55–80% of the cascade's color. A likely cause is the per-light recoloring. Each step gives the lights random colors, so the model may be learning to hedge toward the average color rather than reading each light's color from the emission input. This is a guess from the pictures and has not been tested.
+
+**Dark surfaces come out too bright.** In s1000003, the dark pillar in front is near black in the cascade and mid-gray in the decoder. That room's brightness is 1.15. Since the picture shades with the surface albedo, this means the decoder predicts too much light reaching that pillar's front face.
+
+### Timing and size
+
+These were measured at the end of the run, in PyTorch on MPS.
+
+| Scene | Conv net, once per change | Decoder at 256² (fp32 / fp16) | Decoder at 1080p (fp32 / fp16) |
+|---|---|---|---|
+| 32³ room | 3.4 ms | 1.96 / 1.69 ms | 54.8 / 46.4 ms |
+| 64³ hero room | 14.1 ms | 2.03 / 1.65 ms | 59.1 / 49.5 ms |
+
+The decoder MLP does 17,536 FLOPs per pixel, plus 1,024 for the trilinear reads. That is a little less than the first run's 18.5k, because `--level0 one` makes level 0 cheaper. The encoder has 127,280 parameters, and the decoder MLP has 8,899, which is 17.8 KB in fp16.

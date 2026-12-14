@@ -176,3 +176,59 @@ These are findings, not decisions:
 - **Leave autocast off.** Neither bf16 nor fp16 is faster.
 - **The near-field kernel and the `code_grid` fix remain worth doing.** Together they would cut a room's target about 4×.
 - **64³ rooms cost about 7× a 32³ room in the step,** and about 3× in the target before the `code_grid` fix. That matters for the plan's 20% share of 64³ rooms.
+
+## Step 3: 32k points per step and a cheaper level 0 (Dec 13)
+
+`train_decoder.py` now defaults to 32,768 points per step (`--points`), and it has a new `--level0` flag. The flag picks how many of the two shared residual blocks run at level 0:
+
+- `full` runs both, as in the first run. This is still the default.
+- `one` runs only the first block.
+- `none` runs neither, which is rung 3's layout. Level 0's features then come from the stem alone.
+
+The blocks are shared across levels, so all three variants have the same 127,280 encoder parameters. The variants differ in compute, not in size.
+
+A fourth variant, `thin`, gave level 0 its own two blocks at 16 channels. It was only 8% faster than `full` (37 against 40 ms per step at 32k points), because 16-channel convolutions on MPS are not much cheaper than 32-channel ones. It also added parameters. It was removed without training.
+
+### Step time
+
+These are back-to-back timings in one process on one 32³ room. The variants were interleaved over three rounds, and the rounds agreed within 0.5 ms. The step covers the encoder, the decoder and the optimizer, but not the target.
+
+| level 0 | 8,192 points | 32,768 points |
+|---|---|---|
+| full | 38.0 ms | 40.4 ms |
+| one | 28.5 ms | 30.5 ms |
+| none | 18.6 ms | 20.6 ms |
+
+A room's target for 4 × 32,768 points at 36 rays takes 6.8 ms, now that the near field is a fused kernel. Spread over 4 steps, that is under 2 ms per step.
+
+### Accuracy after 10 minutes
+
+Each variant trained for 10 minutes on the first run's rung 3 room stream, with relative L2, 32k points per step, 36 rays per target and 4 steps per room.
+
+The first `full` and `one` runs shared the GPU with another session's job. Their step times came out 1.5 to 2× too slow. Both were rerun on a quiet GPU, and the numbers below are from the reruns. The contended logs are kept in `out/decoder/contended/`.
+
+The errors come from `train_decoder.py compare`: rel L1 against 256-ray targets on held-out seeds 224–255, 16,384 points per room. "Enclosed" means a near-field hit fraction over 0.5. "Shadow edge" means the light changes by more than 25% over half a voxel.
+
+| level 0 | ms/step in training | steps | held-out | enclosed | shadow edge | picture s224 / s225 | conv net, 32³ / 64³ |
+|---|---|---|---|---|---|---|---|
+| full | 48 | 12,512 | 0.0259 | 0.0889 | 0.0747 | 0.0600 / 0.0412 | 4.2 / 19.0 ms |
+| one | 38 | 15,676 | **0.0226** | **0.0746** | **0.0650** | 0.0487 / 0.0355 | 3.4 / 14.0 ms |
+| none | 28 | 21,244 | 0.0230 | 0.0758 | **0.0650** | 0.0463 / 0.0352 | 2.6 / 9.0 ms |
+| first run (L1, 8k points, 30 min) | 70 | 25,700 | 0.0154 | 0.0476 | 0.0483 | 0.0274 / 0.0261 | — |
+
+The training ms/step includes the targets and the logging. Brightness stayed within 2% of the target for every variant and region. Rung 4 rooms stayed at about 0.60 for all three, so none of them fixes the memorized lights. That is step 4's job.
+
+### What it shows
+
+- **`full` is the worst at equal wall-clock time.** It does the fewest steps, and its extra level-0 compute does not pay for itself in 10 minutes.
+- **`one` and `none` tie.** Their held-out errors differ by 0.0004, and their shadow-edge errors are identical. Point sampling alone moves results by about that much.
+- **Per step, `one` learns more.** It reaches the same error in 26% fewer steps than `none`.
+- **These runs are short.** All three are well behind the first run's 0.0154, which trained 3× longer. The ranking is reliable for 10-minute budgets, but it could shift in 1-hour runs, where model capacity starts to matter more than step count.
+
+### Recommendation
+
+Make `one` the new default. It ties `none` on accuracy and on shadow edges, it costs 25% less per step than `full`, and it keeps one block of context at full resolution for contact shadows. Since it learns more per step than `none`, it should hold up better in longer runs, where the step budget limits less.
+
+`none` is the fallback. If the first 1-hour run shows `one` and `none` still tied, switch to `none`: it is another 33% cheaper per step and 36% cheaper in the conv net at 64³.
+
+The flag's default is still `full`. The change to `one` is a one-word edit, left for approval.
