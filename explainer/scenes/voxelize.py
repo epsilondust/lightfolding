@@ -22,7 +22,7 @@ from mathutils.bvhtree import BVHTree
 
 SOLID = 50.0  # matches scene.SOLID: opaque voxels get this sigma on every channel
 WALL = (0.42, 0.40, 0.45)  # albedo of the rock the cave is carved from
-ORDER = {"air": 0, "rock": 1, "crystal": 2, "emit": 3}  # later kinds overwrite earlier ones
+ORDER = {"air": 0, "rock": 1, "shell": 1, "crystal": 2, "emit": 3}  # later kinds overwrite earlier ones
 
 
 def inside_mask(obj, n, h):
@@ -58,6 +58,31 @@ def inside_mask(obj, n, h):
     return out
 
 
+def shell_mask(obj, n, h):
+    """Boolean (n, n, n) grid in Blender axes: which voxels the mesh surface passes through.
+
+    This is for open meshes, such as most downloaded models, where inside_mask's ray parity breaks.
+    A voxel counts when the surface comes within half its diagonal of the voxel center.
+    For light, an opaque shell blocks just as well as a solid.
+    """
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bm.transform(obj.matrix_world)
+    bvh = BVHTree.FromBMesh(bm)
+    lo = np.min([v.co for v in bm.verts], 0)
+    hi = np.max([v.co for v in bm.verts], 0)
+    bm.free()
+    out = np.zeros((n, n, n), bool)
+    i0, i1 = np.clip(np.floor(lo / h - 1).astype(int), 0, n - 1), np.clip(np.ceil(hi / h).astype(int), 0, n - 1)
+    reach = h * 3 ** 0.5 / 2
+    for ix in range(i0[0], i1[0] + 1):
+        for iy in range(i0[1], i1[1] + 1):
+            for iz in range(i0[2], i1[2] + 1):
+                c = Vector(((ix + 0.5) * h, (iy + 0.5) * h, (iz + 0.5) * h))
+                out[ix, iy, iz] = bvh.find_nearest(c, reach)[0] is not None
+    return out
+
+
 def voxelize(n):
     domain = float(bpy.context.scene["lf_domain"])
     h = domain / n
@@ -67,7 +92,7 @@ def voxelize(n):
     emission = np.zeros((n, n, n, 3), np.float32)
     objs = sorted((o for o in bpy.data.objects if "lf_kind" in o), key=lambda o: ORDER[o["lf_kind"]])
     for obj in objs:
-        m = inside_mask(obj, n, h)
+        m = (shell_mask if obj["lf_kind"] == "shell" else inside_mask)(obj, n, h)
         kind = obj["lf_kind"]
         if kind == "air":
             sigma[m], albedo[m], emission[m] = 0, 0, 0

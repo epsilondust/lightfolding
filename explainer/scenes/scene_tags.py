@@ -2,7 +2,8 @@
 
 Each object carries custom properties that voxelize.py reads. Nothing here depends on the grid size,
 so the same .blend can be voxelized at 64, 96 or 128 per axis.
-  lf_kind:  "air" (carves space out of the solid domain), "rock", "crystal" (translucent) or "emit"
+  lf_kind:  "air" (carves space out of the solid domain), "rock", "shell" (rock, voxelized from the surface, for open meshes),
+            "crystal" (translucent) or "emit"
   lf_color: albedo, which is the scattering color for crystals
   lf_emit:  emitted radiance (r, g, b), already multiplied by strength
   lf_sigma: extinction per Blender unit (r, g, b), only for crystals
