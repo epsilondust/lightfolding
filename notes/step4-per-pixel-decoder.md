@@ -396,3 +396,112 @@ These were measured at the end of the run, in PyTorch on MPS.
 | 64³ hero room | 14.1 ms | 2.03 / 1.65 ms | 59.1 / 49.5 ms |
 
 The decoder MLP does 17,536 FLOPs per pixel, plus 1,024 for the trilinear reads. That is a little less than the first run's 18.5k, because `--level0 one` makes level 0 cheaper. The encoder has 127,280 parameters, and the decoder MLP has 8,899, which is 17.8 KB in fp16.
+
+## Why the wide model is gray: it never reads color (Dec 14)
+
+`model_wide.pt` outputs R = G = B to within about 1% everywhere. I checked three checkpoints to find out why. No training was run for this.
+
+### Summary
+
+- None of the three decoders reads color from its input, including the first run's `model.pt`, which looked colored.
+- The rung 3 models output the same fixed color everywhere. Every rung 3 room has the same four light colors, so a constant color was correct for their training rooms.
+- With random light colors, the best constant color is gray, and that is what the wide model learned.
+- The cause is therefore neither the L2 loss nor a bug in the recoloring. Recoloring only exposed a model that was color-blind all along.
+
+### What I measured
+
+The three checkpoints were:
+
+- `model.pt`: L1 loss, rung 3's fixed lights, 30 minutes.
+- `model_l0one.pt`: relative L2 loss, rung 3's fixed lights, 10 minutes.
+- `model_wide.pt`: relative L2 loss, the wide mix with per-light recoloring, 60 minutes.
+
+Each was scored on four room sets:
+
+- rung 3 held-out seeds 224–227;
+- the first four wide held-out seeds (224 and up, skipping the held-out combination), with procgen's own light colors;
+- the same four wide rooms, recolored once by `recolor` with a fixed seed;
+- the Cornell box.
+
+Each room uses 16,384 points against 256-ray targets, with the same sampling as `compare`. R/G and B/G are channel sums over all points. Chroma is the mean over points of (max − min) / max of the RGB irradiance. A gray prediction has a chroma of 0.
+
+| Rooms | Source | R/G | B/G | Chroma | Rel L1 R / G / B |
+|---|---|---|---|---|---|
+| rung 3 held-out | target | 1.624 | 1.883 | 0.477 | |
+| | `model.pt` | 1.624 | 1.882 | 0.475 | 0.018 / 0.022 / 0.016 |
+| | `model_l0one.pt` | 1.621 | 1.879 | 0.473 | 0.028 / 0.031 / 0.025 |
+| | `model_wide.pt` | 0.997 | 1.004 | 0.015 | 0.143 / 0.492 / 0.209 |
+| wide held-out, procgen colors | target | 1.176 | 0.939 | 0.383 | |
+| | `model.pt` | 1.598 | 1.864 | 0.463 | 4.22 / 2.88 / 6.60 |
+| | `model_l0one.pt` | 1.636 | 1.887 | 0.466 | 4.44 / 2.94 / 6.82 |
+| | `model_wide.pt` | 0.999 | 1.002 | 0.009 | 0.214 / 0.238 / 0.185 |
+| wide held-out, recolored | target | 0.612 | 0.764 | 0.333 | |
+| | `model.pt` | 1.607 | 1.868 | 0.463 | 8.57 / 2.70 / 7.92 |
+| | `model_l0one.pt` | 1.643 | 1.891 | 0.467 | 8.91 / 2.75 / 8.16 |
+| | `model_wide.pt` | 0.999 | 1.001 | 0.009 | 0.322 / 0.225 / 0.148 |
+| Cornell | target | 1.177 | 0.665 | 0.463 | |
+| | `model.pt` | 1.600 | 1.889 | 0.467 | 10.0 / 7.15 / 22.0 |
+| | `model_l0one.pt` | 1.743 | 2.032 | 0.488 | 11.9 / 7.76 / 25.7 |
+| | `model_wide.pt` | 0.998 | 1.005 | 0.015 | 0.490 / 0.422 / 0.378 |
+
+The two rung 3 models give R/G about 1.6 and B/G about 1.9 on every set, whatever the target is. That is the color of rung 3's light. Every rung 3 seed has the same four light colors, which I checked on seeds 0, 5, 224 and 300. The wide model gives 1.00 and 1.00 on every set.
+
+### Channel-swap probe
+
+For this probe, I swapped the R and B channels of the input. I did it once for the emission and once, separately, for the albedo. Light transport is independent per channel, so the correct output is the original output with R and B swapped.
+
+The probe compares the new output against two things:
+
+- the original output with its R and B swapped. A value near 0 means the model reads color.
+- the original output unchanged. A value near 0 means the model ignores color.
+
+For scale, the original output against its own swap is also given.
+
+| Rooms | Swap | Model | Against swapped original | Against unchanged original | Original against its swap |
+|---|---|---|---|---|---|
+| wide, recolored | emission | `model.pt` | 0.122 | 0.0004 | 0.122 |
+| | | `model_l0one.pt` | 0.120 | 0.0007 | 0.120 |
+| | | `model_wide.pt` | 0.0049 | 0.0020 | 0.0040 |
+| | albedo | `model.pt` | 0.123 | 0.0016 | 0.122 |
+| | | `model_l0one.pt` | 0.121 | 0.0024 | 0.120 |
+| | | `model_wide.pt` | 0.0062 | 0.0033 | 0.0040 |
+| Cornell | emission | `model.pt` | 0.135 | 0.0005 | 0.135 |
+| | | `model_l0one.pt` | 0.129 | 0.0003 | 0.129 |
+| | | `model_wide.pt` | 0.0117 | 0.0075 | 0.0079 |
+| | albedo | `model.pt` | 0.137 | 0.0041 | 0.135 |
+| | | `model_l0one.pt` | 0.130 | 0.0031 | 0.129 |
+| | | `model_wide.pt` | 0.0321 | 0.0300 | 0.0079 |
+
+All three models leave their output almost unchanged when R and B are swapped in the input. The rung 3 models stay within 0.05% for an emission swap and within 0.4% for an albedo swap. Neither model reads color from either input.
+
+The wide model's output is so close to gray that swapping it hardly changes anything. Even so, its output also moves less than its own swap would. For example, on the recolored rooms, the emission swap moves the output by 0.0020, against 0.0049 for a true swap.
+
+### Verdict
+
+- **The L2 loss is not the cause.** The L1 model is just as color-blind as the L2 ones. It looked colored only because it had memorized rung 3's light color.
+- **The recoloring is not the cause either, and it is not buggy.** The linearity self-check earlier in this file already matched recolored traces to full traces at 3e-8, and the coder confirmed the batches have colored targets. What recoloring does is make the memorized constant wrong. The constant that best fits random colors is gray.
+- **The real cause is that the network has not learned to carry three independent color channels.** The physics is separate per channel. Channel c's irradiance depends only on channel c's emission, albedo and sigma. The encoder's ReLU convolutions mix the 9 input channels from the first layer on. Learning to keep three linear transports apart is hard, and it is a small part of the loss next to geometry and brightness. In one hour, the model got brightness right (1.00 on held-out rooms) and left color at the average.
+
+### Proposed fix (not run)
+
+A new run needs the user's approval. I would build color into the architecture rather than hope the model learns it.
+
+**1. Per-channel weight sharing. This is my recommendation.**
+
+- Run the encoder once per color channel, with a 3-value input per voxel: (emission_c, sigma_c, albedo_c). The three channels go through as a batch of 3, with shared weights.
+- The MLP outputs one value per channel.
+- Color then follows the input exactly, by construction. The channel-swap test passes with no training.
+- Each step also gets 3 grayscale training examples instead of one colored one.
+- The cost:
+  - The encoder does 3× the work, but its first layer gets narrower.
+  - The feature volume grows 3×.
+  - Most important for real time, the per-pixel MLP runs 3 times. That is about 52k FLOPs per pixel at H = 64.
+  - Narrowing H to about 40 brings the MLP back near today's cost. Whether that is accurate enough would need checking.
+
+**2. A cheaper first try: keep the RGB model and add channel-permutation augmentation.**
+
+- This would be applied to emission, albedo, sigma and the target together, as an exact symmetry like the spatial mirrors.
+- It costs nothing at run time.
+- I rate it less likely to work. The recolored stream already gives the model uncorrelated light colors, and it still settled on gray.
+
+Either way, the next run should report the channel-swap probe and the per-set chroma as standard checks next to rel L1 and brightness.

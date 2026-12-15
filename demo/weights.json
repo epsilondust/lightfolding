@@ -1,0 +1,158 @@
+{
+ "level0": "one",
+ "feat": 16,
+ "levels": 4,
+ "tensors": {
+  "stem.weight": {
+   "offset": 0,
+   "shape": [
+    32,
+    9,
+    3,
+    3,
+    3
+   ]
+  },
+  "stem.bias": {
+   "offset": 7776,
+   "shape": [
+    32
+   ]
+  },
+  "convs.0.weight": {
+   "offset": 7808,
+   "shape": [
+    32,
+    32,
+    3,
+    3,
+    3
+   ]
+  },
+  "convs.0.bias": {
+   "offset": 35456,
+   "shape": [
+    32
+   ]
+  },
+  "convs.1.weight": {
+   "offset": 35488,
+   "shape": [
+    32,
+    32,
+    3,
+    3,
+    3
+   ]
+  },
+  "convs.1.bias": {
+   "offset": 63136,
+   "shape": [
+    32
+   ]
+  },
+  "convs.2.weight": {
+   "offset": 63168,
+   "shape": [
+    32,
+    32,
+    3,
+    3,
+    3
+   ]
+  },
+  "convs.2.bias": {
+   "offset": 90816,
+   "shape": [
+    32
+   ]
+  },
+  "convs.3.weight": {
+   "offset": 90848,
+   "shape": [
+    32,
+    32,
+    3,
+    3,
+    3
+   ]
+  },
+  "convs.3.bias": {
+   "offset": 118496,
+   "shape": [
+    32
+   ]
+  },
+  "down.weight": {
+   "offset": 118528,
+   "shape": [
+    32,
+    32,
+    2,
+    2,
+    2
+   ]
+  },
+  "down.bias": {
+   "offset": 126720,
+   "shape": [
+    32
+   ]
+  },
+  "head.weight": {
+   "offset": 126752,
+   "shape": [
+    16,
+    32,
+    1,
+    1,
+    1
+   ]
+  },
+  "head.bias": {
+   "offset": 127264,
+   "shape": [
+    16
+   ]
+  },
+  "mlp.0.weight": {
+   "offset": 127280,
+   "shape": [
+    64,
+    70
+   ]
+  },
+  "mlp.0.bias": {
+   "offset": 131760,
+   "shape": [
+    64
+   ]
+  },
+  "mlp.2.weight": {
+   "offset": 131824,
+   "shape": [
+    64,
+    64
+   ]
+  },
+  "mlp.2.bias": {
+   "offset": 135920,
+   "shape": [
+    64
+   ]
+  },
+  "mlp.4.weight": {
+   "offset": 135984,
+   "shape": [
+    3,
+    64
+   ]
+  },
+  "mlp.4.bias": {
+   "offset": 136176,
+   "shape": [
+    3
+   ]
+  }
+ }
+}

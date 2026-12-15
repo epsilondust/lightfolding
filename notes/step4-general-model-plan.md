@@ -302,6 +302,8 @@ A rented CUDA GPU is an option for long runs later. The fused kernels are Metal-
 5. The wide family and its contact sheet, plus the three-tier evaluation. Built 2026-12-13 (`notes/step4-per-pixel-decoder.md`); contact sheet `out/decoder/wide_contact_sheet.png`.
 6. A 1-hour run on the mix, judged on Cornell and the hero room.
 
+The 1-hour run (2026-12-13) fixed the memorized lights but came out gray. A check on 2026-12-14 found that no decoder so far reads color from its input: the rung 3 models output rung 3's fixed light color everywhere, and the wide model outputs gray. The cause is the architecture, not the loss or the recoloring (`notes/step4-per-pixel-decoder.md`, "Why the wide model is gray"). The proposed fix is per-channel weight sharing: the same network runs on each color channel's emission and albedo with the shared density, so color follows the input by construction.
+
 ## Rules for every rung
 
 - Keep runs short: minutes per training run at the low rungs, and at most about an hour at rung 4.
