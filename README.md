@@ -2,7 +2,7 @@
 
 **Global illumination you can drag around.** lightfolding teaches a small neural network to stand in for 3D radiance cascades. You move a light or a wall, and the network gives you the new bounced lighting in a few milliseconds. The exact method has to retrace the whole room to do the same.
 
-![A 64³ voxel room lit by the exact radiance cascade, with warm and cool glowing pillars](docs/hero.png)
+![A furnished living room lit by the exact radiance cascade, with a pendant lamp, a sofa and a coffee table](docs/hero.png)
 
 ## Why this matters
 
@@ -52,18 +52,19 @@ Two tricks make the training data cheap.
 
 ## Results
 
-After a one-hour training run, the model lights rooms it has never seen.
+Training is still early. After a one-hour training run, the model lights rooms it has never seen, but its color and brightness are not there yet.
 
-![Left: the exact cascade. Right: the learned model on the same room](docs/cascade_vs_model.png)
+![Left: the exact cascade on the living room. Right: the learned model on the same room, darker and grayer](docs/cascade_vs_model.png)
 
 | Test set | Relative L1 error |
 | --- | --- |
 | New rooms from the training family | 0.23 |
 | A combination of features held out from training | 0.21 |
-| The hero room above | 0.26 |
+| A 64³ starter room | 0.26 |
 | A Cornell box | 0.44 |
+| The living room above, shaded on its meshes | 0.81 |
 
-The comparison above shows the open problem. The model gets the brightness and the shadows, but its light comes out gray. The exact cascade shows colored light bouncing off colored walls, and the model does not reproduce it yet.
+The comparison above shows the open problem. The living room is far from the procedural training rooms, and the model's light comes out dark and gray. The exact cascade shows colored light bouncing off colored walls, and the model does not reproduce it yet.
 
 The cause is in the encoder. It mixes the red, green and blue channels together from its first layer, and it never learned to keep them apart. The planned fix uses the physics directly. Light travels through each color channel independently, so the same network can run once per channel with shared weights. The model then follows the input colors by design.
 
