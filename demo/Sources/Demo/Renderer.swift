@@ -31,7 +31,7 @@ struct Uniforms {
     var up: SIMD3<Float>, scale: Float
     var mode: Int32 = 0, lit: Int32 = 0
     var mlp: (Int32, Int32, Int32, Int32, Int32, Int32) = (0, 0, 0, 0, 0, 0)
-    var selLo = SIMD4<Float>(-1, -1, -1, 0), selHi = SIMD4<Float>(-1, -1, -1, 0)  // the selected box, in voxels
+    var sel = SIMD4<Float>(0, 1, 0, 0)  // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
     init(_ c: Camera, n: Int, aspect: Float, scale: Float) {
         let (f, r, u) = c.basis
         eye = c.eye; self.n = Float(n); forward = f; tanHalfFov = tan(c.fovY / 2); right = r; self.aspect = aspect; up = u
@@ -55,13 +55,21 @@ struct Weights {
         level0 = meta["level0"] as! String
         let data = try Data(contentsOf: URL(fileURLWithPath: prefix + ".bin"))
         floats = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-        buffer = device.makeBuffer(bytes: floats, length: floats.count * 4)!
+        // Only the MLP's tensors go to the GPU as a buffer, small enough (35 KB) for the constant address space.
+        // Every pixel reads the same weight at the same time, which constant memory serves far faster than device memory.
+        var mlp: [Float] = [], at: [Int32] = []
+        for k in Weights.mlpNames {
+            at.append(Int32(mlp.count))
+            let o = offsets[k]!
+            mlp += floats[o..<o + shapes[k]!.reduce(1, *)]
+        }
+        buffer = device.makeBuffer(bytes: mlp, length: mlp.count * 4)!
+        mlpOffsets = (at[0], at[1], at[2], at[3], at[4], at[5])
     }
 
-    var mlpOffsets: (Int32, Int32, Int32, Int32, Int32, Int32) {
-        let o = { (k: String) in Int32(self.offsets[k]!) }
-        return (o("mlp.0.weight"), o("mlp.0.bias"), o("mlp.2.weight"), o("mlp.2.bias"), o("mlp.4.weight"), o("mlp.4.bias"))
-    }
+    static let mlpNames = ["mlp.0.weight", "mlp.0.bias", "mlp.2.weight", "mlp.2.bias", "mlp.4.weight", "mlp.4.bias"]
+    /// Where each MLP tensor starts in buffer.
+    let mlpOffsets: (Int32, Int32, Int32, Int32, Int32, Int32)
 }
 
 final class Renderer: NSObject, MTKViewDelegate {
@@ -77,11 +85,23 @@ final class Renderer: NSObject, MTKViewDelegate {
     var encoder: Encoder?
     var encoderMs: Double = 0  // the last scene change, from request to finished GPU work
     var selected: Int?
+    /// Multiplies the fixed exposure of 0.15 of the largest emission. The - and = keys change it.
+    var exposure: Float = 1
     var camera: Camera
     var albedo: MTLTexture!
     var emission: MTLTexture!
     let encodeQueue: MTLCommandQueue  // its own queue, so scene changes run beside the frames instead of before them
     let stampPipeline: MTLComputePipelineState
+    /// The loaded room's meshes, drawn in place of the voxels, and the pipelines that draw them.
+    var mesh: RoomMesh?
+    let meshPipeline: MTLRenderPipelineState
+    let meshShadePipeline: MTLRenderPipelineState
+    let meshFloatPipeline: MTLRenderPipelineState  // the shade pass into float targets, for the dump modes
+    let depthState: MTLDepthStencilState
+    let decodePipeline: MTLComputePipelineState
+    var irradiance: MTLTexture?  // decodePixels' output, at the size of the last frame
+    lazy var packedMLP: (weights: MTLBuffer, biases: MTLBuffer)? = weights.map(packMLP)
+    var gbuffer: [MTLTexture] = []  // point, normal and albedo, then depth, at the size of the last frame
     var gpuMs: Double = 0
     var frameMs: Double = 0
     private var lastFrame: CFTimeInterval = 0
@@ -98,10 +118,34 @@ final class Renderer: NSObject, MTKViewDelegate {
         desc.colorAttachments[0].pixelFormat = .rgba32Float
         floatPipeline = try device.makeRenderPipelineState(descriptor: desc)
         stampPipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "stamp")!)
+        desc.fragmentFunction = lib.makeFunction(name: "shadeMesh")
+        meshFloatPipeline = try device.makeRenderPipelineState(descriptor: desc)
+        desc.colorAttachments[0].pixelFormat = pixelFormat
+        meshShadePipeline = try device.makeRenderPipelineState(descriptor: desc)
+        let g = MTLRenderPipelineDescriptor()
+        g.vertexFunction = lib.makeFunction(name: "meshVertex")
+        g.fragmentFunction = lib.makeFunction(name: "meshGBuffer")
+        for (i, f) in [MTLPixelFormat.rgba32Float, .rgba16Float, .rgba16Float].enumerated() { g.colorAttachments[i].pixelFormat = f }
+        g.depthAttachmentPixelFormat = .depth32Float
+        meshPipeline = try device.makeRenderPipelineState(descriptor: g)
+        let ds = MTLDepthStencilDescriptor()
+        ds.depthCompareFunction = .less
+        ds.isDepthWriteEnabled = true
+        depthState = device.makeDepthStencilState(descriptor: ds)!
+        decodePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "decodePixels")!)
+        if let p = scene.meshPrefix { mesh = try RoomMesh(device: device, prefix: p) }
         encodeQueue = device.makeCommandQueue()!
         self.scene = scene
         let n = Float(scene.n)
         camera = Camera(target: [n / 2, n / 3, n / 2], distance: 2.0 * n)
+        if scene.hasBase {
+            // The living room is lit by a small bulb and the window, far dimmer on average than its brightest
+            // emitter, which the exposure follows. The decoder also renders it about a third too dark.
+            exposure = 5
+            // A loaded room may fill only part of the grid, so the camera frames the room itself.
+            let lo = SIMD3<Float>(scene.bounds.lo), hi = SIMD3<Float>(scene.bounds.hi)
+            camera = Camera(target: (lo + hi) / 2, distance: 1.2 * simd_reduce_max(hi - lo))
+        }
         super.init()
         upload()
     }
@@ -116,14 +160,17 @@ final class Renderer: NSObject, MTKViewDelegate {
         let set = back!
         let useEncoder = weights != nil && !featuresFromFile
         if useEncoder && encoder?.n != n { encoder = try! Encoder(device: device, weights: weights!, n: n) }
-        // The largest emission comes from the boxes, since every emissive voxel belongs to one.
-        let newScale = scene.boxes.map { $0.emission.max() }.max() ?? 1
-        let stamped = scene.boxes  // the boxes as this set draws them, for the selection tint
+        if roomBuffers == nil { makeRoomBuffers() }
+        let room = roomBuffers!
+        // The largest emission, from the boxes and the base grid. Sprites carry no light in the rooms made so far.
+        let newScale = max(scene.boxes.map { $0.emission.max() }.max() ?? 0, room.baseScale)
         let start = CACurrentMediaTime()
         let cb = MPSCommandBuffer(from: encodeQueue)
-        var args = StampArgs(n: UInt32(n), count: UInt32(scene.boxes.count), writeInput: useEncoder ? 1 : 0, scale: newScale)
+        var args = StampArgs(n: UInt32(n), count: UInt32(scene.boxes.count), writeInput: useEncoder ? 1 : 0,
+                             hasBase: scene.hasBase ? 1 : 0, scale: newScale)
         var boxes = scene.boxes.map { b in
-            GpuBox(lo: SIMD4(SIMD3<Float>(b.lo), 0), hi: SIMD4(SIMD3<Float>(b.hi), 0), albedo: SIMD4(b.albedo, 1), emission: SIMD4(b.emission, 0))
+            GpuBox(lo: SIMD4(SIMD3<Float>(b.lo), 0), hi: SIMD4(SIMD3<Float>(b.hi), 0), albedo: SIMD4(b.albedo, 1),
+                   emission: SIMD4(b.emission, 0), sprite: SIMD4(b.sprite, 0, 0, 0))
         }
         if boxes.isEmpty { boxes = [GpuBox()] }
         let enc = cb.makeComputeCommandEncoder()!
@@ -131,6 +178,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setBytes(&args, length: MemoryLayout<StampArgs>.stride, index: 0)
         enc.setBytes(&boxes, length: MemoryLayout<GpuBox>.stride * boxes.count, index: 1)
         enc.setBuffer(encoder?.inputBuffer ?? device.makeBuffer(length: 16), offset: 0, index: 2)
+        enc.setBuffers([room.emission, room.albedo, room.sprites], offsets: [0, 0, 0], range: 3..<6)
         enc.setTextures([set.albedo, set.emission], range: 0..<2)
         enc.dispatchThreads(MTLSize(width: n, height: n, depth: n), threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
         enc.endEncoding()
@@ -140,7 +188,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let finish = { [unowned self] in
             // The finished set goes to the front, and the old front becomes the next back set.
             let old = (albedo, emission, features)
-            (albedo, emission, scale, frontBoxes) = (set.albedo, set.emission, newScale, stamped)
+            (albedo, emission, scale) = (set.albedo, set.emission, newScale)
             if useEncoder { features = set.features }
             if let a = old.0, let e = old.1 {
                 back = Volume(albedo: a, emission: e, features: useEncoder && old.2.count == 16 ? old.2 : makeFeatures(n))
@@ -175,10 +223,21 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     struct Volume { var albedo: MTLTexture; var emission: MTLTexture; var features: [MTLTexture] }
     var back: Volume?
-    /// The boxes as the front set was stamped. During a drag the scene is ahead of the drawn set until the next
-    /// scene change finishes, and the tint must follow what is drawn.
-    var frontBoxes: [Box] = []
     var busy = false, dirty = false
+
+    /// The scene's base grid and sprites on the GPU, uploaded once, since a drag only moves boxes.
+    /// The starter room has neither, and gets small placeholders.
+    struct RoomBuffers { var emission: MTLBuffer; var albedo: MTLBuffer; var sprites: MTLBuffer; var baseScale: Float }
+    var roomBuffers: RoomBuffers?
+
+    func makeRoomBuffers() {
+        func buffer(_ a: [SIMD4<Float>]) -> MTLBuffer {
+            a.isEmpty ? device.makeBuffer(length: 16)! : device.makeBuffer(bytes: a, length: a.count * 16)!
+        }
+        let baseScale = scene.baseEmission.map { simd_reduce_max(SIMD3($0.x, $0.y, $0.z)) }.max() ?? 0
+        roomBuffers = RoomBuffers(emission: buffer(scene.baseEmission), albedo: buffer(scene.baseAlbedo),
+                                  sprites: buffer(scene.sprites), baseScale: baseScale)
+    }
 
     func makeSet(_ n: Int) -> Volume {
         func grid() -> MTLTexture {
@@ -246,14 +305,16 @@ final class Renderer: NSObject, MTKViewDelegate {
     func encode(_ cb: MTLCommandBuffer, pass: MTLRenderPassDescriptor, size: CGSize, mode: Int32 = 0) {
         var u = Uniforms(camera, n: scene.n, aspect: Float(size.width / size.height), scale: scale)
         u.mode = mode
-        if let i = selected, i < frontBoxes.count {
-            let b = frontBoxes[i]
-            u.selLo = SIMD4(SIMD3<Float>(b.lo), 0)
-            u.selHi = SIMD4(SIMD3<Float>(b.hi), 0)
-        }
+        // The stamp marks each voxel with its box, so the tint follows the drawn set even mid-drag.
+        if let i = selected { u.sel.x = Float(i + 1) }
+        u.sel.y = exposure
         let lit = weights != nil && features.count == 16
         u.lit = lit ? 1 : 0
         if let w = weights { u.mlp = w.mlpOffsets }
+        if let mesh {
+            encodeMesh(mesh, cb, pass: pass, size: size, u: &u, lit: lit)
+            return
+        }
         let enc = cb.makeRenderCommandEncoder(descriptor: pass)!
         enc.setRenderPipelineState(mode == 0 && pass.colorAttachments[0].texture?.pixelFormat != .rgba32Float ? pipeline : floatPipeline)
         enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
@@ -263,6 +324,94 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setFragmentTexture(emission, index: 1)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
+    }
+
+    /// The meshes into the G-buffer, then one fullscreen pass that lights each pixel with the decoder.
+    func encodeMesh(_ mesh: RoomMesh, _ cb: MTLCommandBuffer, pass: MTLRenderPassDescriptor, size: CGSize, u: inout Uniforms, lit: Bool) {
+        let w = Int(size.width), h = Int(size.height)
+        if gbuffer.first?.width != w || gbuffer.first?.height != h {
+            gbuffer = [MTLPixelFormat.rgba32Float, .rgba16Float, .rgba16Float, .depth32Float].map { f in
+                let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: f, width: w, height: h, mipmapped: false)
+                d.usage = [.renderTarget, .shaderRead]
+                d.storageMode = .private
+                return device.makeTexture(descriptor: d)!
+            }
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: w, height: h, mipmapped: false)
+            d.usage = [.shaderRead, .shaderWrite]
+            d.storageMode = .private
+            irradiance = device.makeTexture(descriptor: d)!
+        }
+        let gp = MTLRenderPassDescriptor()
+        for i in 0..<3 {
+            gp.colorAttachments[i].texture = gbuffer[i]
+            gp.colorAttachments[i].loadAction = .clear
+            gp.colorAttachments[i].clearColor = MTLClearColor()
+            gp.colorAttachments[i].storeAction = .store
+        }
+        gp.depthAttachment.texture = gbuffer[3]
+        gp.depthAttachment.clearDepth = 1
+        gp.depthAttachment.storeAction = .dontCare
+        let enc = cb.makeRenderCommandEncoder(descriptor: gp)!
+        enc.setRenderPipelineState(meshPipeline)
+        enc.setDepthStencilState(depthState)
+        enc.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
+        enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+        enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+        let eye = camera.eye
+        for d in mesh.draws {
+            if let wall = d.wall, (eye[wall.axis] - wall.plane) * wall.sign < 0 { continue }
+            var a = DrawArgs(color: SIMD4(d.color, 1), textured: d.texture == nil ? 0 : 1, cutout: d.cutout ? 1 : 0, piece: d.piece)
+            if let e = d.emit { a.emit = SIMD4(e, 1) }
+            if d.piece > 0 {
+                let i = Int(d.piece) - 1
+                a.offset = SIMD4(SIMD3<Float>(scene.boxes[i].lo &- scene.origins[i]), 0)
+            }
+            enc.setVertexBytes(&a, length: MemoryLayout<DrawArgs>.stride, index: 2)
+            enc.setFragmentBytes(&a, length: MemoryLayout<DrawArgs>.stride, index: 2)
+            enc.setFragmentTexture(d.texture ?? mesh.blank, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: d.first, vertexCount: d.count)
+        }
+        enc.endEncoding()
+        if lit {
+            // The decoder for every pixel, one SIMD group per 8 x 4 tile.
+            let c = cb.makeComputeCommandEncoder()!
+            c.setComputePipelineState(decodePipeline)
+            c.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+            c.setBuffer(packedMLP!.weights, offset: 0, index: 1)
+            c.setBuffer(packedMLP!.biases, offset: 0, index: 2)
+            c.setTextures([gbuffer[0], gbuffer[1]], range: 0..<2)
+            c.setTextures(features, range: 2..<18)
+            c.setTexture(irradiance, index: 18)
+            c.dispatchThreadgroups(MTLSize(width: (w + 7) / 8, height: (h + 3) / 4, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            c.endEncoding()
+        }
+        let shade = cb.makeRenderCommandEncoder(descriptor: pass)!
+        shade.setRenderPipelineState(pass.colorAttachments[0].texture?.pixelFormat == .rgba32Float ? meshFloatPipeline : meshShadePipeline)
+        shade.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+        shade.setFragmentTexture(gbuffer[0], index: 0)
+        shade.setFragmentTexture(gbuffer[1], index: 1)
+        shade.setFragmentTexture(gbuffer[2], index: 18)
+        shade.setFragmentTexture(irradiance, index: 19)
+        shade.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        shade.endEncoding()
+    }
+
+    /// The MLP laid out for decodePixels' matrix multiplies: each layer transposed to [in][out] and zero padded to
+    /// multiples of 8 (70 inputs to 72, 3 outputs to 8), as half, and each bias repeated over 8 rows, as float.
+    func packMLP(_ w: Weights) -> (weights: MTLBuffer, biases: MTLBuffer) {
+        var weights: [Float16] = [], biases: [Float] = []
+        for (layer, (inPad, outPad)) in [(0, (72, 64)), (2, (64, 64)), (4, (64, 8))] {
+            let W = w.offsets["mlp.\(layer).weight"]!, B = w.offsets["mlp.\(layer).bias"]!
+            let shape = w.shapes["mlp.\(layer).weight"]!  // [out][in]
+            var t = [Float](repeating: 0, count: inPad * outPad)
+            for o in 0..<shape[0] { for i in 0..<shape[1] { t[i * outPad + o] = w.floats[W + o * shape[1] + i] } }
+            var b = [Float](repeating: 0, count: 8 * outPad)
+            for r in 0..<8 { for o in 0..<shape[0] { b[r * outPad + o] = w.floats[B + o] } }
+            weights += t.map { Float16($0) }
+            biases += b
+        }
+        return (device.makeBuffer(bytes: weights, length: weights.count * 2)!, device.makeBuffer(bytes: biases, length: biases.count * 4)!)
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -337,8 +486,10 @@ final class Renderer: NSObject, MTKViewDelegate {
 
 /// Must match StampArgs in Shaders.swift.
 struct StampArgs {
-    var n: UInt32, count: UInt32, writeInput: UInt32, scale: Float
+    var n: UInt32, count: UInt32, writeInput: UInt32, hasBase: UInt32, scale: Float
     var wall = SIMD4<Float>(Scene.wall, 1), floor = SIMD4<Float>(Scene.floor, 1), ceiling = SIMD4<Float>(Scene.ceiling, 1)
 }
 
-struct GpuBox { var lo = SIMD4<Float>(), hi = SIMD4<Float>(), albedo = SIMD4<Float>(), emission = SIMD4<Float>() }
+struct GpuBox {
+    var lo = SIMD4<Float>(), hi = SIMD4<Float>(), albedo = SIMD4<Float>(), emission = SIMD4<Float>(), sprite = SIMD4<Int32>(-1, 0, 0, 0)
+}

@@ -157,3 +157,91 @@ A plain (c − 1) × 2 + 1 would not have worked. It maps the pillar's top at 31
 **Check.** The 64³ output against PyTorch is still rel L1 0.0004, brightness 1.0002.
 
 The snapshot is `out/demo/selected_64.png`: box 0 is selected, tinted red, and standing on the floor.
+
+## The living room, with movable furniture (Dec 15)
+
+The app loads the furnished living room from `notes/living-room-scene.md` in place of the starter room. It draws the room's real meshes. The voxels are used only for the lighting. Each piece of furniture can be dragged across the floor while the lighting updates.
+
+```
+blender -b out/living_room/living_room_voxels.blend --python demo/living_room.py -- 64 out/demo/living_room --sky 3
+demo/.build/release/Demo --room out/demo/living_room --weights out/demo/weights
+```
+
+`--sky 3` triples the daylight, the glowing panel outside the window, from strength 4 to 12. The script applies it after its check against the npz. That makes the window the room's brightest light, so the exposure now follows the daylight instead of the bulb.
+
+### Export
+
+`demo/living_room.py` runs in Blender on the tagged scene, in about 1.5 s. It writes two things.
+
+**The lighting voxels.** The script repeats `voxelize.py`'s pass and keeps track of which piece wrote each voxel last. It writes a base grid, which is the room without the movable pieces, so it holds the floor and rug under each piece. It also writes one voxel sprite per piece. The script checks that base plus pieces rebuilds `explainer/scenes/living_room_64.npz` exactly.
+
+**The meshes.** These are 347,360 triangles in 55 draws, one per object and material, in renderer voxel units. They come with 17 base color textures saved as PNGs.
+
+- A material whose base color is procedural, like the floor's planks, takes the voxel albedo as a flat color.
+- Materials with alpha 0 are left out. That is the picture frame's glass.
+- Leaves are cut out by their texture's alpha.
+- The floor and ceiling slabs reach past the walls, so the room's boxes are clipped to the room plus the walls' thickness.
+
+There are seven pieces: the sofa with its pillows, the coffee table, the armchair, the side table with its vase, two plants, and the shelves. The window trinkets, the painting and the lamp stay fixed.
+
+### Drawing
+
+A frame takes two passes.
+
+1. **G-buffer.** The meshes are rasterized into a G-buffer that holds the point, the normal, the piece and the albedo. They use the same pinhole camera as the ray march, so picking still agrees with the picture.
+2. **Lighting.** A compute kernel, `decodePixels`, runs the decoder for every pixel of the G-buffer and writes an irradiance texture. So the decoder runs once per pixel, however much the meshes overdraw.
+3. **Shading.** A fullscreen pass shades each pixel from the G-buffer and the irradiance.
+
+**Cut-away.** A wall, the floor or the ceiling is hidden while the camera is outside its inner face.
+
+**Normals.** The model only knows the six axis normals, while a mesh's normal can point anywhere. So the irradiance blends the decoder at the axis normals on the normal's side, weighted by its squared components, as an ambient cube does. An axis-aligned face needs one evaluation. On average a pixel needs 1.17.
+
+**Where the lighting is read.** A mesh lies inside the shell voxels that were voxelized from it. So the point is moved half a voxel along its normal, toward the air, which is where the model was trained.
+
+**Moving pieces.** A drag moves the piece's box, as before. The stamp moves its lighting sprite, and the piece's meshes are offset by how far the box has moved. The red tint covers the selected piece's meshes.
+
+**Exposure.** The room is lit by a small bulb and the window. On average that is far dimmer than its brightest emitter, which the exposure follows, and the decoder also renders it about a third too dark. So a loaded room starts at 5× the starter room's exposure. The `-` and `=` keys change it, and `--exposure` sets it from the command line.
+
+### Checks
+
+- **Starter room at 64³:** unchanged. Rel L1 0.0004, brightness 1.0002 against PyTorch.
+- **Living room:** `demo/export.py check` now takes the app's normals (`--dump-normals`) and blends the same way. Over 510,495 pixels it gives rel L1 0.0012 and brightness 1.0007.
+- **Pictures:** `out/demo/living_room.png`, and `out/demo/living_room_moved.png`, which has the armchair moved 8 voxels and selected.
+
+### The decoder kernel
+
+Each SIMD group lights an 8 × 4 tile of pixels.
+
+- **Rows.** Each of the tile's decoder evaluations (pixel and axis normal) is one row of the MLP's input. The rows are packed together.
+- **Layers.** Each block of 8 rows goes through the three layers as 8 × 8 `simdgroup_matrix` multiplies.
+- **Precision.** Activations and weights are half precision, and sums and biases stay in float. `Renderer.packMLP` transposes each layer and pads it to multiples of 8.
+
+**What limits the speed.** The limit is how many SIMD groups fit on a GPU core at once, and threadgroup memory decides that. I tried four versions at 1080p:
+
+| version | 1080p frame |
+|---|---|
+| decoder in the fragment shader, fp32 | 32 ms |
+| kernel, fp32, all 48 rows through each weight tile (28 KB per group) | 88 ms |
+| kernel, fp32, 8 rows at a time (5 KB per group) | 20 ms |
+| kernel, half storage, 8 rows at a time (2.4 KB per group) | 6.7 ms |
+
+Batching rows to reuse weights needed more memory, and it ran slower.
+
+**Check.** The kernel still matches PyTorch's fp32 decoder: rel L1 0.0014, brightness 1.0007, over 510,495 pixels.
+
+**The starter room.** The starter room's voxel path still runs the decoder in its fragment shader.
+
+### Timings at 64³
+
+| | time |
+|---|---|
+| scene change | 19 ms |
+| frame at 960×720 | 2.9 ms |
+| frame at 1080p | 6.7 ms |
+| 1080p frame during a scene change | 15 ms |
+
+### Limits
+
+- **The model.** The lighting is gray and too dark, because `model_wide.pt` outputs gray irradiance in every room. It scores rel L1 0.70 on this room.
+- **Picking.** It uses each piece's voxel bounding box.
+- **Movement.** Pieces only slide on the floor plan, and they can overlap.

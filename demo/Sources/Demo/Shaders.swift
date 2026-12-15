@@ -9,15 +9,14 @@ struct Uniforms {
     float3 right; float aspect;
     float3 up; float scale;    // scale: the room's largest emission, which the model's output is relative to
     int mode; int lit; int mlp[6];  // mode 0 shades, 1 writes hit points, 2 writes irradiance; lit: features loaded
-    float4 selLo, selHi;            // the selected box, in voxels, highlighted on screen
+    float4 sel;                     // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
 };
 
 // The decoder MLP, as in train_decoder.Decoder.decode: 4 levels of 16 features read trilinearly at the point,
 // then the normal and the point's offset inside its voxel, through 70 -> 64 -> 64 -> 3 and a softplus.
 // Weights are PyTorch's Linear layout, [out][in], at the offsets in u.mlp: weight then bias per layer.
-float3 decode(float3 p, float3 nrm, constant Uniforms& u, device const float* w,
-              array<texture3d<float>, 16> feats, sampler s) {
-    float x[70], h[64], g[64];
+// The MLP's input at a point, all but the normal: the features, then the point's offset inside its voxel.
+void features(thread float* x, float3 p, constant Uniforms& u, array<texture3d<float>, 16> feats, sampler s) {
     // grid_sample with align_corners=False and border padding is the texture's own normalized, clamped lookup.
     float3 uvw = p / u.n;
     for (int i = 0; i < 16; i++) {
@@ -25,7 +24,11 @@ float3 decode(float3 p, float3 nrm, constant Uniforms& u, device const float* w,
         x[4 * i] = f.x; x[4 * i + 1] = f.y; x[4 * i + 2] = f.z; x[4 * i + 3] = f.w;
     }
     float3 fr = p - floor(p);
-    x[64] = nrm.x; x[65] = nrm.y; x[66] = nrm.z; x[67] = fr.x; x[68] = fr.y; x[69] = fr.z;
+    x[67] = fr.x; x[68] = fr.y; x[69] = fr.z;
+}
+
+float3 mlp(thread const float* x, constant Uniforms& u, constant float* w) {
+    float h[64], g[64];
     for (int o = 0; o < 64; o++) {
         float a = w[u.mlp[1] + o];
         for (int i = 0; i < 70; i++) a += w[u.mlp[0] + o * 70 + i] * x[i];
@@ -45,6 +48,15 @@ float3 decode(float3 p, float3 nrm, constant Uniforms& u, device const float* w,
     return u.scale * e;
 }
 
+float3 decode(float3 p, float3 nrm, constant Uniforms& u, constant float* w,
+              array<texture3d<float>, 16> feats, sampler s) {
+    float x[70];
+    features(x, p, u, feats, s);
+    x[64] = nrm.x; x[65] = nrm.y; x[66] = nrm.z;
+    return mlp(x, u, w);
+}
+
+
 // reference.py's tonemap: exposure, extended Reinhard on the largest channel with white 20, gamma 1/2.2.
 float3 tonemap(float3 x) {
     float Y = max(max(x.r, x.g), x.b);
@@ -55,24 +67,40 @@ float3 tonemap(float3 x) {
 struct VOut { float4 pos [[position]]; float2 uv; };
 
 // The room's grids from its boxes, one thread per voxel, as Scene.voxelize paints them on the CPU: the shell's
-// walls, then the floor and the ceiling, then each box in order. It writes the albedo (alpha 1 for solid) and
-// emission textures the frame marches through, and, when input is set, the conv net's 9-channel input as
-// [channel][x][y][z]: emission / scale, sigma / SOLID, albedo.
-struct GpuBox { float4 lo, hi, albedo, emission; };
-struct StampArgs { uint n, count, writeInput; float scale; float4 wall, floor, ceiling; };
+// walls, then the floor and the ceiling, or a loaded room's base grid instead, then each box in order. A box with a
+// sprite paints the sprite's solid voxels only. It writes the albedo (alpha 1 for solid) and emission textures the
+// frame marches through, and, when input is set, the conv net's 9-channel input as [channel][x][y][z]:
+// emission / scale, sigma / SOLID, albedo. Emission's alpha holds the index plus 1 of the box that painted the voxel,
+// so the frame can tint exactly the selected piece's voxels.
+struct GpuBox { float4 lo, hi, albedo, emission; int4 sprite; };
+struct StampArgs { uint n, count, writeInput, hasBase; float scale; float4 wall, floor, ceiling; };
 
 kernel void stamp(constant StampArgs& s [[buffer(0)]], constant GpuBox* boxes [[buffer(1)]], device float* input [[buffer(2)]],
+                  device const float4* baseEmission [[buffer(3)]], device const float4* baseAlbedo [[buffer(4)]],
+                  device const float4* sprites [[buffer(5)]],
                   texture3d<float, access::write> albedo [[texture(0)]], texture3d<float, access::write> emission [[texture(1)]],
                   uint3 g [[thread_position_in_grid]]) {
     uint n = s.n;
     if (any(g >= n)) return;
     float4 a = 0, e = 0;
-    if (g.x == 0 || g.x == n - 1 || g.z == 0 || g.z == n - 1) a = s.wall;
-    if (g.y == 0) a = s.floor;
-    if (g.y == n - 1) a = s.ceiling;
+    if (s.hasBase) {
+        uint v = (g.z * n + g.y) * n + g.x;
+        a = baseAlbedo[v];
+        e = baseEmission[v];
+    } else {
+        if (g.x == 0 || g.x == n - 1 || g.z == 0 || g.z == n - 1) a = s.wall;
+        if (g.y == 0) a = s.floor;
+        if (g.y == n - 1) a = s.ceiling;
+    }
     float3 p = float3(g);
     for (uint i = 0; i < s.count; i++) {
-        if (all(p >= boxes[i].lo.xyz) && all(p < boxes[i].hi.xyz)) { a = boxes[i].albedo; e = boxes[i].emission; }
+        GpuBox b = boxes[i];
+        if (!(all(p >= b.lo.xyz) && all(p < b.hi.xyz))) continue;
+        if (b.sprite.x < 0) { a = b.albedo; e = float4(b.emission.rgb, i + 1); continue; }
+        // Sprites are (albedo, emission) pairs per voxel of the box, x fastest.
+        uint3 l = uint3(p - b.lo.xyz), size = uint3(b.hi.xyz - b.lo.xyz);
+        uint v = uint(b.sprite.x) + (l.z * size.y + l.y) * size.x + l.x;
+        if (sprites[2 * v].a > 0) { a = sprites[2 * v]; e = float4(sprites[2 * v + 1].rgb, i + 1); }
     }
     albedo.write(a, g);
     emission.write(e, g);
@@ -92,6 +120,165 @@ vertex VOut fullscreen(uint vid [[vertex_id]]) {
     o.pos = float4(p * 2 - 1, 0, 1);
     o.uv = p * 2 - 1;
     return o;
+}
+
+// Meshes. A first pass rasterizes them into a G-buffer: the point and whether it is diffuse (1) or emissive (2),
+// the normal and the piece the mesh belongs to, and the albedo or emitted color. A fullscreen pass then lights
+// each pixel with the decoder, so the decoder runs once per pixel, whatever the overdraw.
+struct MeshVertex { packed_float3 pos; packed_float3 nrm; packed_float2 uv; };
+struct DrawArgs { float4 color, emit, offset; int textured, cutout, piece, pad; };
+struct GOut { float4 pos [[position]]; float3 world; float3 nrm; float2 uv; };
+struct GBuf { float4 pos [[color(0)]]; float4 nrm [[color(1)]]; float4 albedo [[color(2)]]; };
+
+// The same pinhole as the ray march's, so picking and both renderers agree. Depth runs from 0.05 to 1000 voxels.
+vertex GOut meshVertex(uint vid [[vertex_id]], device const MeshVertex* v [[buffer(0)]], constant Uniforms& u [[buffer(1)]],
+                       constant DrawArgs& d [[buffer(2)]]) {
+    MeshVertex m = v[vid];
+    float3 p = float3(m.pos) + d.offset.xyz;
+    float3 q = p - u.eye;
+    float z = dot(q, u.forward), near = 0.05, far = 1000;
+    GOut o;
+    o.pos = float4(dot(q, u.right) / (u.tanHalfFov * u.aspect), dot(q, u.up) / u.tanHalfFov, far * (z - near) / (far - near), z);
+    o.world = p;
+    o.nrm = float3(m.nrm);
+    o.uv = float2(m.uv);
+    return o;
+}
+
+fragment GBuf meshGBuffer(GOut in [[stage_in]], constant Uniforms& u [[buffer(1)]], constant DrawArgs& d [[buffer(2)]],
+                          texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(filter::linear, mip_filter::linear, address::repeat);
+    float4 c = d.textured ? tex.sample(s, in.uv) : float4(d.color.rgb, 1);
+    if (d.cutout && c.a < 0.5) discard_fragment();  // leaves cut out by their texture's alpha
+    float3 n = normalize(in.nrm);
+    if (dot(n, u.eye - in.world) < 0) n = -n;  // the downloaded meshes are open, so either side can face the camera
+    GBuf g;
+    g.pos = float4(in.world, d.emit.a > 0 ? 2 : 1);
+    g.nrm = float4(n, d.piece);
+    g.albedo = float4(d.emit.a > 0 ? d.emit.rgb : c.rgb, 1);
+    return g;
+}
+
+// The decoder for every mesh pixel, on the matrix units. One SIMD group lights an 8 x 4 tile of pixels.
+//
+// The model only knows the six axis normals. A mesh's normal points anywhere, so a pixel's irradiance blends the
+// decoder at the axis normals on its side, weighted by the normal's squared components, as an ambient cube does.
+// The weights sum to 1, and an axis-aligned face needs one evaluation. Each evaluation is one row of the MLP's input.
+// The tile's rows are packed together and pushed through the three layers 8 rows at a time, as 8 x 8 matrix multiplies.
+//
+// What limits speed is how many SIMD groups fit on a GPU core at once, and threadgroup memory decides that.
+// So the activations and weights are half precision, which halves that memory, and the sums stay in float.
+// Batching more rows per weight load needed more memory and ran slower.
+//
+// The weights come from Renderer.packMLP: each layer transposed to [in][out] and zero padded to multiples of 8,
+// as half. The biases are float, each repeated over 8 rows, so a bias tile loads as the sum's starting value.
+constant uint W1 = 0, W2 = W1 + 72 * 64, W3 = W2 + 64 * 64;
+constant uint B1 = 0, B2 = B1 + 8 * 64, B3 = B2 + 8 * 64;
+
+// One 8 x 8 output tile of in * W + B, at column j, with in [8][K] in threadgroup memory, into T as float.
+void tile(threadgroup const half* in, uint K, device const half* W, device const float* B, uint N, uint j,
+          threadgroup float* T) {
+    simdgroup_half8x8 a, w;
+    simdgroup_float8x8 acc;
+    simdgroup_load(acc, B + j, N);
+    for (uint k = 0; k < K; k += 8) {
+        simdgroup_load(a, in + k, K);
+        simdgroup_load(w, W + k * N + j, N);
+        simdgroup_multiply_accumulate(acc, a, w, acc);
+    }
+    simdgroup_store(acc, T, 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// A hidden layer: relu(in * W + B) into out [8][N] as half.
+void hidden(threadgroup const half* in, uint K, device const half* W, device const float* B, uint N,
+            threadgroup half* out, threadgroup float* T, ushort lane) {
+    for (uint j = 0; j < N; j += 8) {
+        tile(in, K, W, B, N, j, T);
+        for (uint i = lane; i < 64; i += 32) out[(i / 8) * N + j + i % 8] = half(max(T[i], 0.0f));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* W [[buffer(1)]],
+                         device const float* B [[buffer(2)]],
+                         texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
+                         array<texture3d<float>, 16> feats [[texture(2)]], texture2d<float, access::write> irradiance [[texture(18)]],
+                         uint2 tileId [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+    threadgroup half X[8 * 72], H[8 * 64];  // layer 2 writes back into X
+    threadgroup float T[64];
+    uint2 px = tileId * uint2(8, 4) + uint2(lane % 8, lane / 8);
+    bool inside = px.x < irradiance.get_width() && px.y < irradiance.get_height();
+    float4 P = inside ? gpos.read(px) : 0, N = inside ? gnrm.read(px) : 0;
+    bool diffuse = inside && P.w == 1;
+    // A mesh lies inside the shell voxels voxelize.py made from it, so the point moves half a voxel off the
+    // surface, toward the air, where the model was trained.
+    float3 p = P.xyz + 0.5 * N.xyz;
+    uint count = 0;
+    for (int i = 0; i < 3 && diffuse; i++) count += N[i] * N[i] >= 1e-3;
+    uint first = simd_prefix_exclusive_sum(count), total = simd_sum(count);
+    float3 E = 0;
+    for (uint base = 0; base < total; base += 8) {
+        for (uint i = lane; i < 8 * 72; i += 32) X[i] = 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Each pixel writes its own rows that fall in this block: the features, the axis normal, then the offset
+        // inside the voxel, as train_decoder.Decoder.decode orders them.
+        uint r = first;
+        for (int i = 0; i < 3 && diffuse; i++) {
+            if (N[i] * N[i] < 1e-3) continue;
+            if (r >= base && r < base + 8) {
+                threadgroup half* x = X + (r - base) * 72;
+                // grid_sample with align_corners=False and border padding is the texture's normalized, clamped lookup.
+                for (int f = 0; f < 16; f++) {
+                    half4 v = half4(feats[f].sample(s, p / u.n));
+                    x[4 * f] = v.x; x[4 * f + 1] = v.y; x[4 * f + 2] = v.z; x[4 * f + 3] = v.w;
+                }
+                x[64 + i] = sign(N[i]);
+                float3 fr = p - floor(p);
+                x[67] = fr.x; x[68] = fr.y; x[69] = fr.z;
+            }
+            r++;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        hidden(X, 72, W + W1, B + B1, 64, H, T, lane);
+        hidden(H, 64, W + W2, B + B2, 64, X, T, lane);
+        tile(X, 64, W + W3, B + B3, 8, 0, T);
+        // softplus, as torch's threshold of 20, back to the room's scale, weighted for the blend
+        r = first;
+        for (int i = 0; i < 3 && diffuse; i++) {
+            float k = N[i] * N[i];
+            if (k < 1e-3) continue;
+            if (r >= base && r < base + 8) {
+                float3 a = float3(T[(r - base) * 8], T[(r - base) * 8 + 1], T[(r - base) * 8 + 2]);
+                E += u.scale * select(log(1 + exp(a)), a, a > 20) * k;
+            }
+            r++;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (inside) irradiance.write(float4(E, 1), px);
+}
+
+fragment float4 shadeMesh(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]],
+                          texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
+                          texture2d<float> galbedo [[texture(18)]], texture2d<float> irradiance [[texture(19)]]) {
+    uint2 px = uint2(in.pos.xy);
+    float4 P = gpos.read(px), N = gnrm.read(px);
+    float3 a = galbedo.read(px).rgb;
+    bool diffuse = P.w == 1;
+    // decodePixels lit the point half a voxel off the surface. See there.
+    if (u.mode == 1) return float4(P.xyz + 0.5 * N.xyz, diffuse ? 1 : -1);
+    if (u.mode == 3) return float4(N.xyz, 0);
+    float3 E = diffuse && u.lit ? irradiance.read(px).rgb : 0;
+    if (u.mode == 2) return float4(E, 1);
+    if (P.w == 0) return float4(0.02, 0.02, 0.025, 1);
+    if (P.w == 2) return float4(pow(a / max(max(a.r, a.g), max(a.b, 1e-6)), 1 / 2.2), 1);  // lights at full brightness
+    // The selected piece gets a red tint, so it's clear what a drag will move.
+    float3 tint = u.sel.x > 0 && N.w == u.sel.x ? float3(1.5, 0.45, 0.4) : 1;
+    if (u.lit) return float4(tonemap(tint * a * E / M_PI_F * u.sel.y / (u.scale * 0.15)), 1);
+    float3 c = a * (0.45 + 0.55 * max(dot(N.xyz, normalize(float3(0.4, 0.8, -0.3))), 0.0));  // flat, before any weights
+    return float4(pow(clamp(tint * c, 0.0, 1.0), 1 / 2.2), 1);
 }
 
 struct Hit { bool ok; int3 voxel; float3 normal; float3 pos; };
@@ -129,7 +316,7 @@ Hit march(float3 o, float3 d, float n, texture3d<float> albedo) {
     return h;
 }
 
-fragment float4 shade(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]], device const float* w [[buffer(1)]],
+fragment float4 shade(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant float* w [[buffer(1)]],
                       texture3d<float> albedo [[texture(0)]], texture3d<float> emission [[texture(1)]],
                       array<texture3d<float>, 16> feats [[texture(2)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
@@ -149,10 +336,10 @@ fragment float4 shade(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]], 
     if (u.mode == 2) return float4(E, 1);
     if (!h.ok) return float4(0.02, 0.02, 0.025, 1);
     float3 a = albedo.read(uint3(h.voxel)).rgb;
-    // The selected box gets a red tint, so it's clear what a drag will move.
-    float3 tint = all(float3(h.voxel) >= u.selLo.xyz) && all(float3(h.voxel) < u.selHi.xyz) ? float3(1.5, 0.45, 0.4) : 1;
+    // The selected box gets a red tint, so it's clear what a drag will move. The stamp marked its voxels.
+    float3 tint = u.sel.x > 0 && emission.read(uint3(h.voxel)).a == u.sel.x ? float3(1.5, 0.45, 0.4) : 1;
     float3 c;
-    if (diffuse && u.lit) return float4(tonemap(tint * a * E / M_PI_F / (u.scale * 0.15)), 1);
+    if (diffuse && u.lit) return float4(tonemap(tint * a * E / M_PI_F * u.sel.y / (u.scale * 0.15)), 1);
     if (!diffuse) c = e / max(max(e.r, e.g), e.b);  // lights show their color at full brightness
     else c = a * (0.45 + 0.55 * max(dot(h.normal, normalize(float3(0.4, 0.8, -0.3))), 0.0));  // flat, before any weights
     return float4(pow(clamp(tint * c, 0.0, 1.0), 1 / 2.2), 1);

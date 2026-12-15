@@ -38,10 +38,10 @@ final class RoomView: MTKView {
             let p = o + (g.y - o.y) / d.y * d
             var b = renderer.scene.boxes[i]
             let size = b.hi &- b.lo
-            let n = Int32(renderer.scene.n)
             var lo = g.lo &+ SIMD3<Int32>(Int32((p.x - g.start.x).rounded()), 0, Int32((p.z - g.start.z).rounded()))
-            lo.x = min(max(lo.x, 1), n - 1 - size.x)
-            lo.z = min(max(lo.z, 1), n - 1 - size.z)
+            let bounds = renderer.scene.bounds
+            lo.x = min(max(lo.x, bounds.lo.x), bounds.hi.x - size.x)
+            lo.z = min(max(lo.z, bounds.lo.z), bounds.hi.z - size.z)
             if lo != b.lo {
                 b.lo = lo
                 b.hi = lo &+ size
@@ -52,6 +52,14 @@ final class RoomView: MTKView {
     }
 
     override func rightMouseDragged(with e: NSEvent) { pan(e) }
+
+    override func keyDown(with e: NSEvent) {
+        switch e.charactersIgnoringModifiers {
+        case "=", "+": renderer.exposure *= 1.25
+        case "-": renderer.exposure /= 1.25
+        default: super.keyDown(with: e)
+        }
+    }
 
     override func scrollWheel(with e: NSEvent) {
         renderer.camera.distance = max(2, renderer.camera.distance * exp(-Float(e.scrollingDeltaY) * 0.01))
@@ -102,8 +110,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self else { return }
             let r = self.renderer!
-            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   scene change %.2f ms",
-                                            r.scene.n, r.frameMs, r.gpuMs, r.encoderMs)
+            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   scene change %.2f ms   exposure %.2f (- =)",
+                                            r.scene.n, r.frameMs, r.gpuMs, r.encoderMs, r.exposure)
         }
     }
 
@@ -120,16 +128,19 @@ func savePNG(_ rgba: [UInt8], width: Int, height: Int, to path: String) {
     CGImageDestinationFinalize(dest)
 }
 
-// Usage: Demo [--n 32|64] [--weights prefix] [--features prefix] then optionally, to render offscreen and exit:
+// Usage: Demo [--n 32|64 | --room prefix] [--weights prefix] [--features prefix] then optionally, to render offscreen and exit:
 // --snapshot out.png, --dump-scene scene.bin, --dump-hits hits.bin, --dump-E E.bin.
 let args = CommandLine.arguments
 func arg(_ name: String) -> String? { args.firstIndex(of: name).map { args[$0 + 1] } }
-let n = arg("--n").map { Int($0)! } ?? 32
+// --room loads a room from demo/living_room.py, at its own size, in place of the starter room.
+let room = try arg("--room").map { try Scene.load(prefix: $0) }
+let n = room?.n ?? arg("--n").map { Int($0)! } ?? 32
 
 func makeRenderer(_ device: MTLDevice) throws -> Renderer {
-    let r = try Renderer(device: device, scene: .starter(n: n))
+    let r = try Renderer(device: device, scene: room ?? .starter(n: n))
     if let w = arg("--weights") { r.weights = try Weights(device: device, prefix: w) }
     if let f = arg("--features") { try r.loadFeatures(prefix: f) }
+    if let x = arg("--exposure") { r.exposure = Float(x)! }
     r.upload()  // again, now that the weights are in: this runs the encoder
     return r
 }
@@ -151,7 +162,7 @@ func bench(_ reps: Int = 20, _ f: () -> Double) -> (gpu: Double, wall: Double) {
     return (gpu.sorted()[reps / 2], wall.sorted()[reps / 2])
 }
 
-let offscreen = ["--snapshot", "--dump-scene", "--dump-hits", "--dump-E", "--bench"].contains { args.contains($0) }
+let offscreen = ["--snapshot", "--dump-scene", "--dump-hits", "--dump-E", "--dump-normals", "--bench"].contains { args.contains($0) }
 if offscreen {
     let r = try makeRenderer(MTLCreateSystemDefaultDevice()!)
     if let m = arg("--move") {
@@ -191,6 +202,7 @@ if offscreen {
     }
     if let p = arg("--dump-hits") { write(r.dump(mode: 1, width: 960, height: 720), p) }
     if let p = arg("--dump-E") { write(r.dump(mode: 2, width: 960, height: 720), p) }
+    if let p = arg("--dump-normals") { write(r.dump(mode: 3, width: 960, height: 720), p) }  // meshes only
     if let p = arg("--snapshot") {
         savePNG(r.snapshot(width: 960, height: 720), width: 960, height: 720, to: p)
         print("saved \(p)")

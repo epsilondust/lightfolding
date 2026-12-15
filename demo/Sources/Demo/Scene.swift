@@ -1,3 +1,4 @@
+import Foundation
 import simd
 
 /// A box of voxels, from lo up to but not including hi, in voxel units at the room's size.
@@ -6,6 +7,8 @@ struct Box {
     var hi: SIMD3<Int32>
     var albedo: SIMD3<Float>
     var emission: SIMD3<Float> = .zero
+    /// Where the box's voxel sprite starts in Scene.sprites, in voxels, or -1 for a plain box of one material.
+    var sprite: Int32 = -1
     var isLight: Bool { emission != .zero }
 }
 
@@ -14,6 +17,47 @@ struct Box {
 struct Scene {
     var n: Int
     var boxes: [Box]
+    /// A loaded room's grids without its movable pieces, as emission and albedo per voxel with x fastest.
+    /// Empty for the starter room, whose shell is painted from the colors below.
+    var baseEmission: [SIMD4<Float>] = []
+    var baseAlbedo: [SIMD4<Float>] = []
+    /// Every sprite box's voxels, as (albedo, emission) pairs, x fastest. Albedo's alpha 0 marks an empty voxel.
+    var sprites: [SIMD4<Float>] = []
+    /// Where a drag may move a box, in voxels: the room inside its shell, on x and z.
+    var bounds: (lo: SIMD3<Int32>, hi: SIMD3<Int32>)
+    var hasBase: Bool { !baseAlbedo.isEmpty }
+    /// Each box's position when loaded. A loaded room's meshes move by how far their box has moved since.
+    var origins: [SIMD3<Int32>] = []
+    /// The loaded room's file prefix, whose meshes the app draws in place of the voxels.
+    var meshPrefix: String?
+
+    init(n: Int, boxes: [Box]) {
+        self.n = n
+        self.boxes = boxes
+        bounds = (SIMD3(repeating: 1), SIMD3(repeating: Int32(n - 1)))
+    }
+
+    /// A room from demo/living_room.py: the base grid, then each movable piece as a box with a voxel sprite.
+    static func load(prefix: String) throws -> Scene {
+        let meta = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: prefix + ".json"))) as! [String: Any]
+        let data = try Data(contentsOf: URL(fileURLWithPath: prefix + ".bin"))
+        let all = data.withUnsafeBytes { Array($0.bindMemory(to: SIMD4<Float>.self)) }
+        let n = meta["n"] as! Int, m = n * n * n
+        let v3 = { (a: Any?) in SIMD3<Int32>((a as! [Int]).map { Int32($0) }) }
+        var scene = Scene(n: n, boxes: (meta["pieces"] as! [[String: Any]]).map { p in
+            let lo = v3(p["lo"])
+            return Box(lo: lo, hi: lo &+ v3(p["size"]), albedo: .zero, sprite: Int32(p["offset"] as! Int))
+        })
+        scene.baseEmission = Array(all[0..<m])
+        scene.baseAlbedo = Array(all[m..<2 * m])
+        scene.sprites = Array(all[(2 * m)...])
+        scene.origins = scene.boxes.map(\.lo)
+        scene.meshPrefix = prefix
+        // A piece may sit one voxel into the shell, as the shelves sit against the front wall.
+        let room = meta["room"] as! [String: Any]
+        scene.bounds = (v3(room["lo"]) &- 1, v3(room["hi"]) &+ 1)
+        return scene
+    }
     static let wall = SIMD3<Float>(0.6, 0.6, 0.62)
     static let floor = SIMD3<Float>(0.5, 0.5, 0.52)
     static let ceiling = SIMD3<Float>(0.75, 0.75, 0.75)
@@ -44,8 +88,8 @@ struct Scene {
     /// Emission, sigma and albedo grids, indexed [x, y, z] with x fastest, as RGBA so they fit 3D textures.
     /// Sigma is 50 (SOLID in scene.py) for opaque voxels and 0 for air. Later boxes paint over earlier ones.
     func voxelize() -> (emission: [SIMD4<Float>], albedo: [SIMD4<Float>]) {
-        var emission = [SIMD4<Float>](repeating: .zero, count: n * n * n)
-        var albedo = [SIMD4<Float>](repeating: .zero, count: n * n * n)
+        var emission = hasBase ? baseEmission : [SIMD4<Float>](repeating: .zero, count: n * n * n)
+        var albedo = hasBase ? baseAlbedo : [SIMD4<Float>](repeating: .zero, count: n * n * n)
         func paint(_ lo: SIMD3<Int>, _ hi: SIMD3<Int>, _ a: SIMD3<Float>, _ e: SIMD3<Float>) {
             for z in max(lo.z, 0)..<min(hi.z, n) {
                 for y in max(lo.y, 0)..<min(hi.y, n) {
@@ -57,15 +101,30 @@ struct Scene {
                 }
             }
         }
-        // The shell: walls on x and z, floor at y = 0 and ceiling at y = n - 1.
-        paint([0, 0, 0], [1, n, n], Scene.wall, .zero)
-        paint([n - 1, 0, 0], [n, n, n], Scene.wall, .zero)
-        paint([0, 0, 0], [n, n, 1], Scene.wall, .zero)
-        paint([0, 0, n - 1], [n, n, n], Scene.wall, .zero)
-        paint([0, 0, 0], [n, 1, n], Scene.floor, .zero)
-        paint([0, n - 1, 0], [n, n, n], Scene.ceiling, .zero)
-        for b in boxes {
+        if !hasBase {
+            // The shell: walls on x and z, floor at y = 0 and ceiling at y = n - 1.
+            paint([0, 0, 0], [1, n, n], Scene.wall, .zero)
+            paint([n - 1, 0, 0], [n, n, n], Scene.wall, .zero)
+            paint([0, 0, 0], [n, n, 1], Scene.wall, .zero)
+            paint([0, 0, n - 1], [n, n, n], Scene.wall, .zero)
+            paint([0, 0, 0], [n, 1, n], Scene.floor, .zero)
+            paint([0, n - 1, 0], [n, n, n], Scene.ceiling, .zero)
+        }
+        for b in boxes where b.sprite < 0 {
             paint(SIMD3<Int>(truncatingIfNeeded: b.lo), SIMD3<Int>(truncatingIfNeeded: b.hi), b.albedo, b.emission)
+        }
+        // Sprite boxes paint only their solid voxels. Box order is kept only among plain boxes and among sprites,
+        // which is enough here, since a room has one kind or the other.
+        for b in boxes where b.sprite >= 0 {
+            let lo = SIMD3<Int>(truncatingIfNeeded: b.lo), size = SIMD3<Int>(truncatingIfNeeded: b.hi &- b.lo)
+            for z in 0..<size.z { for y in 0..<size.y { for x in 0..<size.x {
+                let s = Int(b.sprite) + (z * size.y + y) * size.x + x
+                let p = lo &+ SIMD3(x, y, z)
+                guard sprites[2 * s].w > 0, all(p .>= 0), all(p .< n) else { continue }
+                let i = (p.z * n + p.y) * n + p.x
+                albedo[i] = sprites[2 * s]
+                emission[i] = SIMD4(sprites[2 * s + 1].x, sprites[2 * s + 1].y, sprites[2 * s + 1].z, 0)
+            } } }
         }
         return (emission, albedo)
     }

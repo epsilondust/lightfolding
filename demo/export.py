@@ -4,8 +4,9 @@
         writes weights.bin (every tensor as float32, back to back) and weights.json (names, offsets, shapes)
     uv run python demo/export.py features out/decoder/model_wide.pt out/demo/scene.bin out/demo/features
         reads a room the app dumped with --dump-scene, runs the conv net, and writes its feature volumes
-    uv run python demo/export.py check out/decoder/model_wide.pt out/demo/scene.bin out/demo/hits.bin out/demo/E.bin
-        decodes the app's hit points in PyTorch and compares with the app's own irradiance
+    uv run python demo/export.py check out/decoder/model_wide.pt out/demo/scene.bin out/demo/hits.bin out/demo/E.bin [normals.bin]
+        decodes the app's hit points in PyTorch and compares with the app's own irradiance. With the app's mesh
+        normals (--dump-normals), it blends the decoder over the axis normals, as the app's decodeBlend does.
 
 The app's grids are float32 RGBA with x fastest, then y, then z. PyTorch's are indexed [x, y, z, channel].
 """
@@ -58,9 +59,20 @@ def main():
     hits = torch.from_numpy(np.fromfile(sys.argv[4], np.float32).reshape(-1, 4)).to(D.DEV)
     E_app = torch.from_numpy(np.fromfile(sys.argv[5], np.float32).reshape(-1, 4)[:, :3]).to(D.DEV)
     ok = hits[:, 3] >= 0
-    o, k = hits[ok, :3], hits[ok, 3].long()
     with torch.no_grad():
-        E = model.decode(feats, o, D.NORMALS.to(D.DEV)[k], scale)
+        if len(sys.argv) > 6:
+            # Mesh pixels: hits hold the point and 1, and the normals file holds any unit normal.
+            nrm = torch.from_numpy(np.fromfile(sys.argv[6], np.float32).reshape(-1, 4)[:, :3]).to(D.DEV)[ok]
+            o, E = hits[ok, :3], 0
+            for i in range(3):
+                k = nrm[:, i] ** 2
+                k = torch.where(k < 1e-3, 0, k)
+                axis = torch.zeros_like(nrm)
+                axis[:, i] = torch.sign(nrm[:, i])
+                E = E + k[:, None] * model.decode(feats, o, axis, scale)
+        else:
+            o, k = hits[ok, :3], hits[ok, 3].long()
+            E = model.decode(feats, o, D.NORMALS.to(D.DEV)[k], scale)
     print(f"{ok.sum().item()} diffuse hit pixels: app against PyTorch decoder, rel L1 {D.rel_l1(E_app[ok], E).item():.4f}, "
           f"brightness {(E_app[ok].sum() / E.sum()).item():.4f}")
 
