@@ -15,7 +15,9 @@ struct Uniforms {
     int rays;                       // near-field rays per pixel, for a far-field model
     int directRays;                 // shadow rays per pixel to the small lights, for a far-field model
     int faces;                      // the small lights' faces in the faces buffer
-    int seed; int pad;
+    int seed;
+    int contact;                    // 1 to darken a full model's irradiance by its contact rays' visibility, the trial
+    int fine; int pad[3];           // fine voxels per voxel in the contact rays' grid, or 0 to use the room's own
     float4 sel;                     // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
 };
 
@@ -225,6 +227,38 @@ float3 directLight(float3 o, float3 nx, device const float* faces, int F, int S,
         acc += w * faceAt(faces, j, 2);
     }
     return acc / float(S);
+}
+
+// The contact rays of reference.mesh_picture, on the fine occupancy grid: K cosine rays from the mesh point
+// itself, starting 1.5 fine voxels out along the normal, out to INTERVAL0 = 4 voxels. Returns the share that get
+// out, which the cosine-weighted rays make the cosine-weighted visibility. k is fine voxels per voxel.
+float contactVisibility(float3 o, float3 nr, int K, thread uint& st, texture3d<uint> fine, int k) {
+    int nf = int(fine.get_width());
+    float3 a = (o + 1.5 / float(k) * nr) * float(k);
+    float3 t = normalize(cross(nr, abs(nr.x) < 0.9 ? float3(1, 0, 0) : float3(0, 1, 0)));
+    float3 b = cross(nr, t);
+    int s = int(sqrt(float(K)) + 0.5);
+    float turn = rand01(st), escaped = 0, len = 4.0 * float(k);
+    for (int j = 0; j < K; j++) {
+        float u1 = (float(j / s) + rand01(st)) / float(s);
+        float phi = 2 * M_PI_F * ((float(j % s) + rand01(st)) / float(s) + turn);
+        float r = sqrt(u1);
+        float3 d = r * cos(phi) * t + r * sin(phi) * b + sqrt(max(1 - u1, 0.0)) * nr;
+        int3 i = int3(floor(a)), step = int3(sign(d));
+        step = select(step, int3(1), step == 0);
+        float3 tmax = (float3(i) + float3(step > 0) - a) / d, tdelta = 1 / abs(d);
+        bool blocked = false;
+        for (int q = 0; q < 3 * int(len) + 3; q++) {
+            int ax = (tmax.x <= tmax.y && tmax.x <= tmax.z) ? 0 : (tmax.y <= tmax.z ? 1 : 2);
+            float tt = tmax[ax];
+            i[ax] += step[ax];
+            tmax[ax] += tdelta[ax];
+            if (tt >= len || any(i < 0) || any(i >= nf)) break;
+            if (fine.read(uint3(i)).r > 0) { blocked = true; break; }
+        }
+        escaped += blocked ? 0 : 1;
+    }
+    return escaped / float(K);
 }
 
 // train_decoder.compose: the traced parts plus the model's two fields, weighted by the share of rays that got out.
@@ -444,6 +478,8 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
     }
     // A far-field model's E so far is its field F.
     if (u.far && diffuse) E = composeFar(nearTex.read(px), directTex.read(px).rgb, E, Bf);
+    // The contact trial: a full model's irradiance darkened by the contact rays' visibility.
+    if (u.contact && !u.far && diffuse) E *= nearTex.read(px).w;
     if (inside) irradiance.write(float4(E, 1), px);
 }
 
@@ -515,6 +551,8 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (u.far && diffuse) E = composeFar(nearTex.read(px), directTex.read(px).rgb, E, Bf);
+    // The contact trial: a full model's irradiance darkened by the contact rays' visibility.
+    if (u.contact && !u.far && diffuse) E *= nearTex.read(px).w;
     if (inside) irradiance.write(float4(E, 1), px);
 }
 
@@ -525,13 +563,23 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
                       texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
                       texture3d<float> albedo [[texture(2)]], texture3d<float> emission [[texture(3)]],
                       texture3d<float> small [[texture(4)]], texture2d<float, access::write> nearTex [[texture(5)]],
-                      texture2d<float, access::write> directTex [[texture(6)]], uint2 px [[thread_position_in_grid]]) {
+                      texture2d<float, access::write> directTex [[texture(6)]], texture3d<uint> fine [[texture(7)]],
+                      uint2 px [[thread_position_in_grid]]) {
     if (px.x >= nearTex.get_width() || px.y >= nearTex.get_height()) return;
     float4 P = gpos.read(px), N = gnrm.read(px);
     if (P.w != 1) { nearTex.write(0, px); directTex.write(0, px); return; }
     float3 axis, nr = normalize(N.xyz);
     float3 q = snapToFace(P.xyz + 0.5 * N.xyz, nr, albedo, int(u.n), axis);
     uint st = pcg(px.x + 8192 * px.y + pcg(uint(u.seed)));
+    if (!u.far) {
+        // The contact trial for a full model, which already learned the near field's light: only the visibility,
+        // from the fine grid when there is one, as mesh_picture traces, or else from the room's own grid.
+        float V = u.fine > 0 ? contactVisibility(P.xyz, nr, u.rays, st, fine, u.fine)
+                             : nearField(q, nr, u.rays, st, albedo, emission, small, int(u.n)).w;
+        nearTex.write(float4(0, 0, 0, V), px);
+        directTex.write(0, px);
+        return;
+    }
     nearTex.write(nearField(q, nr, u.rays, st, albedo, emission, small, int(u.n)), px);
     directTex.write(float4(directLight(q, nr, faces, u.faces, u.directRays, st, albedo, int(u.n)), 0), px);
 }

@@ -57,6 +57,7 @@ final class RoomView: MTKView {
         switch e.charactersIgnoringModifiers {
         case "=", "+": renderer.exposure *= 1.25
         case "-": renderer.exposure /= 1.25
+        case "c": renderer.contact.toggle()
         default: super.keyDown(with: e)
         }
     }
@@ -100,7 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         label = NSTextField(labelWithString: "")
         label.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         label.textColor = .white
-        label.frame = NSRect(x: 10, y: view.frame.height - 30, width: 600, height: 20)
+        label.frame = NSRect(x: 10, y: view.frame.height - 30, width: 760, height: 20)
         label.autoresizingMask = [.minYMargin]
         view.addSubview(label)
         window.center()
@@ -110,8 +111,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self else { return }
             let r = self.renderer!
-            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   scene change %.2f ms   exposure %.2f (- =)",
-                                            r.scene.n, r.frameMs, r.gpuMs, r.encoderMs, r.exposure)
+            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   scene change %.2f ms   exposure %.2f (- =)   contact %@ (c)",
+                                            r.scene.n, r.frameMs, r.gpuMs, r.encoderMs, r.exposure, r.contact ? "on" : "off")
         }
     }
 
@@ -144,6 +145,9 @@ func makeRenderer(_ device: MTLDevice) throws -> Renderer {
     // Rays per pixel for a far-field model: near-field rays (a square, as the teacher's) and shadow rays.
     if let x = arg("--rays") { r.rays = Int(x)! }
     if let x = arg("--direct-rays") { r.directRays = Int(x)! }
+    // The contact trial, and the fine grid its rays use (demo/export.py fine). The c key toggles it.
+    if args.contains("--contact") { r.contact = true }
+    if let f = arg("--fine") { try r.loadFine(path: f) }
     r.upload()  // again, now that the weights are in: this runs the encoder
     return r
 }

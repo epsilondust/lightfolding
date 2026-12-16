@@ -138,3 +138,51 @@ So I changed no training queries. The smallest change that closes the traced par
 - **Not timed.** `findSmallLights` runs on the CPU at every scene change. It's outside the timed scene change, and I didn't time it.
 - **Joint-only commands.** `compare`, `contact` and `color_line` still assume a full-target model.
 - **Untested on a trained far model.** No far-field model is trained. Whether F and B come out as smooth as expected is what the first run will show.
+
+## The contact trial (Dec 16)
+
+The user wanted to see contact rays before any far-field model is trained. The current models learned the full light, near field included. So adding a traced near field on top of them would count it twice.
+
+For this trial, the contact rays act only as a visibility factor. The app multiplies a full model's irradiance by the cosine-weighted share of short rays that get out. That's approximate: the model's own darkening in corners now counts twice. The proper sum comes with the far-field retrain.
+
+### How it runs
+
+```
+uv run python demo/export.py fine out/living_room_64/occupancy_512.npz out/demo/living_room_fine.bin
+uv run python demo/export.py weights out/decoder/model_perchannel2.pt out/demo/weights_perchannel
+demo/.build/release/Demo --room out/demo/living_room --weights out/demo/weights_perchannel --fine out/demo/living_room_fine.bin --contact
+```
+
+- **The rays.** They are `mesh_picture`'s: from the mesh point itself, 1.5 fine voxels out along the smooth normal, then K cosine rays out to 4 voxels, through occupancy.py's 512³ grid. That grid takes 128 MB as a texture.
+- **Controls.** The `c` key toggles the trial, and `--contact` starts with it on. `--rays` sets K, default 16.
+- **Without the fine grid.** Without `--fine`, or once a piece has moved (the fine grid is the room as loaded), the rays fall back to the room's own 64³ grid, from the snapped point.
+- **Meshes only.** It runs on the mesh path only.
+
+### Check
+
+From the app's 510,495 mesh points, the app's visibility at 256 rays averages 0.5734. The same from PyTorch's `NearField` on the fine grid, with 1024 rays, also averages 0.5734. The mean absolute difference is 0.004.
+
+### Pictures
+
+`out/demo/living_room_contact_off.png` and `out/demo/living_room_contact_on.png`, with model_perchannel2.
+
+With the trial on, the floor darkens under the coffee table, the sofa and the armchair, and so do the corners and the bookshelf's cubbies.
+
+The floor and the walls also darken along the cut-away walls. Those walls are hidden from the camera but still in the grid, so the rays see them.
+
+16 rays leave visible speckle, since there is no denoiser.
+
+### Cost at 1080p
+
+| | frame |
+|---|---|
+| off | 8.3 ms |
+| on, fine grid, 4 rays | 13.2 ms |
+| on, fine grid, 9 rays | 18.9 ms |
+| on, fine grid, 16 rays | 26.8 ms |
+| on, fine grid, 64 rays | 77.8 ms |
+| on, the room's own 64³ grid, 16 rays | 10.0 ms |
+
+Each fine-grid ray costs about 1.15 ms at 1080p, because a 4-voxel ray walks up to 32 fine voxels through a 128 MB texture.
+
+Skipping empty space would cut that. That means walking the coarse cells and stepping through fine voxels only where a cell holds fine geometry, which needs a 64³ mask built from the fine grid at load.

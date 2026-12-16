@@ -32,7 +32,8 @@ struct Uniforms {
     var mode: Int32 = 0, lit: Int32 = 0
     var mlp: (Int32, Int32, Int32, Int32, Int32, Int32) = (0, 0, 0, 0, 0, 0)
     var perChannel: Int32 = 0, far: Int32 = 0, inputs: Int32 = 70, rays: Int32 = 16
-    var directRays: Int32 = 4, faces: Int32 = 0, seed: Int32 = 0, pad: Int32 = 0
+    var directRays: Int32 = 4, faces: Int32 = 0, seed: Int32 = 0, contact: Int32 = 0
+    var fine: Int32 = 0, pad: (Int32, Int32, Int32) = (0, 0, 0)
     var sel = SIMD4<Float>(0, 1, 0, 0)  // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
     init(_ c: Camera, n: Int, aspect: Float, scale: Float) {
         let (f, r, u) = c.basis
@@ -133,6 +134,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     var smallMask: MTLTexture?
     /// Near-field and shadow rays per pixel for a far-field model. --rays and --direct-rays set them.
     var rays = 16, directRays = 4
+    /// The contact trial: a full model's irradiance times the cosine-weighted visibility of short rays from each
+    /// mesh point, as mesh_picture traces them. The c key and --contact turn it on. It is a stand-in until a
+    /// far-field model is trained: the model already learned the near field's light, so this darkens corners twice.
+    var contact = false
+    /// occupancy.py's fine grid, from export.py fine and --fine, for the contact rays. It is the room as loaded,
+    /// so once a piece moves, the contact rays fall back to the room's own grid.
+    var fineGrid: MTLTexture?
     var irradiance: MTLTexture?  // decodePixels' output, at the size of the last frame
     lazy var packedMLP: (weights: MTLBuffer, biases: MTLBuffer)? = weights.map(packMLP)
     var gbuffer: [MTLTexture] = []  // point, normal and albedo, then depth, at the size of the last frame
@@ -342,6 +350,23 @@ final class Renderer: NSObject, MTKViewDelegate {
                            bytesPerRow: n, bytesPerImage: n * n)
     }
 
+    /// The fine grid from export.py fine: one byte per fine voxel, x fastest, nonzero where opaque.
+    func loadFine(path: String) throws {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let nf = Int(round(pow(Double(data.count), 1.0 / 3)))
+        let d = MTLTextureDescriptor()
+        d.textureType = .type3D
+        d.pixelFormat = .r8Uint
+        d.width = nf; d.height = nf; d.depth = nf
+        d.usage = [.shaderRead]
+        let t = device.makeTexture(descriptor: d)!
+        data.withUnsafeBytes {
+            t.replace(region: MTLRegionMake3D(0, 0, 0, nf, nf, nf), mipmapLevel: 0, slice: 0, withBytes: $0.baseAddress!,
+                      bytesPerRow: nf, bytesPerImage: nf * nf)
+        }
+        fineGrid = t
+    }
+
     func featureSizes(_ n: Int) -> [Int] { weights?.featureSizes(n) ?? (0..<16).map { n >> ($0 / 4) } }
 
     func makeFeatures(_ n: Int) -> [MTLTexture] {
@@ -408,6 +433,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.inputs = Int32(w.inputs)
         }
         u.rays = Int32(rays); u.directRays = Int32(directRays); u.faces = Int32(faceCount)
+        u.contact = contact ? 1 : 0
+        let moved = zip(scene.boxes, scene.origins).contains { $0.lo != $1 }
+        if let f = fineGrid, !moved { u.fine = Int32(f.width / scene.n) }
         if let mesh {
             encodeMesh(mesh, cb, pass: pass, size: size, u: &u, lit: lit)
             return
@@ -473,13 +501,13 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.drawPrimitives(type: .triangle, vertexStart: d.first, vertexCount: d.count)
         }
         enc.endEncoding()
-        if lit && u.far == 1 {
-            // A far-field model's traced parts first, one thread per pixel.
+        if lit && (u.far == 1 || u.contact == 1) {
+            // A far-field model's traced parts first, or the contact rays, one thread per pixel.
             let t = cb.makeComputeCommandEncoder()!
             t.setComputePipelineState(tracePipeline)
             t.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
-            t.setBuffer(facesBuffer, offset: 0, index: 1)
-            t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask, nearTex, directTex], range: 0..<7)
+            t.setBuffer(facesBuffer ?? device.makeBuffer(length: 36), offset: 0, index: 1)
+            t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask ?? albedo, nearTex, directTex, fineGrid ?? albedo], range: 0..<8)
             t.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
             t.endEncoding()
         }
