@@ -170,7 +170,14 @@ With the trial on, the floor darkens under the coffee table, the sofa and the ar
 
 The floor and the walls also darken along the cut-away walls. Those walls are hidden from the camera but still in the grid, so the rays see them.
 
-16 rays leave visible speckle, since there is no denoiser.
+At 16 rays, the raw visibility is speckled. So the app now smooths it with `reference.denoise`'s filter, ported to Metal as `denoiseNear`. It runs 4 edge-aware à-trous passes, at steps of 1, 2, 4 and 8 pixels, on V alone.
+
+- **Edge stops.** A neighbor counts less when its normal turns, or when it sits off this pixel's tangent plane.
+- **Noise stop.** A neighbor also counts less when its V differs by more than the two pixels' combined noise. The noise starts from the binomial variance of K rays, and the filter carries it through the passes. This is what keeps the contact shadows sharp.
+- **Controls.** The `d` key toggles the filter, and `--no-denoise` starts with it off.
+- **Far mode.** In far mode, the near hits' emission and the direct light stay unfiltered for now.
+
+The filter costs 2.8 ms at 1080p, taking the frame from 26.8 ms to 29.6 ms.
 
 ### Cost at 1080p
 

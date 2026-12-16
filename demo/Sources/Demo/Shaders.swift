@@ -584,6 +584,53 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
     directTex.write(float4(directLight(q, nr, faces, u.faces, u.directRays, st, albedo, int(u.n)), 0), px);
 }
 
+// One pass of reference.denoise's edge-aware a-trous filter, on the traced visibility V alone (nearTex.w).
+// The passes run at steps 1, 2, 4 and 8 pixels. The first reads V from nearTex and starts its variance from
+// the binomial noise of K rays; the passes in between ping-pong (V, variance) through src and dst; the last
+// writes V back into nearTex. A neighbor counts less when its normal turns, when it is off this pixel's tangent
+// plane, or when its V differs by more than the two pixels' combined noise, which keeps contact shadows sharp.
+// shortcut: in far mode the near hits' emission (nearTex.xyz) and the direct light stay unfiltered; filter them
+// too if their noise shows once a far-field model is trained.
+// The denoiser's visibility and its variance at a pixel. Half a ray each way keeps the variance above 0 where
+// every ray agreed, so those pixels still smooth with their neighbors.
+float2 visibilityAt(uint2 q, int step, float K, texture2d<float, access::read_write> nearTex, texture2d<float> src) {
+    if (step > 1) return src.read(q).xy;
+    float v = nearTex.read(q).w, b = (v * K + 0.5) / (K + 1);
+    return float2(v, b * (1 - b) / K);
+}
+
+kernel void denoiseNear(constant Uniforms& u [[buffer(0)]], constant int& step [[buffer(1)]],
+                        texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
+                        texture2d<float, access::read_write> nearTex [[texture(2)]], texture2d<float> src [[texture(3)]],
+                        texture2d<float, access::write> dst [[texture(4)]], uint2 px [[thread_position_in_grid]]) {
+    int W = nearTex.get_width(), H = nearTex.get_height();
+    if (int(px.x) >= W || int(px.y) >= H) return;
+    float4 P = gpos.read(px);
+    if (P.w != 1) { if (step < 8) dst.write(0, px); return; }
+    float3 p = P.xyz, n = normalize(gnrm.read(px).xyz);
+    float K = float(u.rays);
+    float2 c = visibilityAt(px, step, K, nearTex, src);
+    // The size of one pixel at this distance, for the camera's vertical field of view.
+    float foot = max(length(p - u.eye) * 2 * u.tanHalfFov / float(H), 1e-6);
+    const float h[5] = {1.0 / 16, 1.0 / 4, 3.0 / 8, 1.0 / 4, 1.0 / 16};
+    float acc = 0, vacc = 0, wsum = 0;
+    for (int a = 0; a < 5; a++) for (int b = 0; b < 5; b++) {
+        int2 q = int2(px) + int2(b - 2, a - 2) * step;
+        if (any(q < 0) || q.x >= W || q.y >= H) continue;
+        float4 Pq = gpos.read(uint2(q));
+        if (Pq.w != 1) continue;
+        float2 o = visibilityAt(uint2(q), step, K, nearTex, src);
+        float w = h[a] * h[b] * pow(max(dot(n, normalize(gnrm.read(uint2(q)).xyz)), 0.0), 64.0);
+        w *= exp(-abs(dot(Pq.xyz - p, n)) / foot);
+        w *= exp(-abs(o.x - c.x) / (sqrt(c.y + o.y) + 1e-6));
+        acc += w * o.x; vacc += w * w * o.y; wsum += w;
+    }
+    wsum = max(wsum, 1e-12);
+    float2 r = float2(acc / wsum, vacc / (wsum * wsum));
+    if (step < 8) dst.write(float4(r, 0, 0), px);
+    else nearTex.write(float4(nearTex.read(px).xyz, r.x), px);
+}
+
 fragment float4 shadeMesh(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]],
                           texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
                           texture2d<float> galbedo [[texture(18)]], texture2d<float> irradiance [[texture(19)]],

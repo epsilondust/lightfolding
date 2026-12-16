@@ -58,6 +58,7 @@ final class RoomView: MTKView {
         case "=", "+": renderer.exposure *= 1.25
         case "-": renderer.exposure /= 1.25
         case "c": renderer.contact.toggle()
+        case "d": renderer.denoise.toggle()
         default: super.keyDown(with: e)
         }
     }
@@ -111,8 +112,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self else { return }
             let r = self.renderer!
-            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   scene change %.2f ms   exposure %.2f (- =)   contact %@ (c)",
-                                            r.scene.n, r.frameMs, r.gpuMs, r.encoderMs, r.exposure, r.contact ? "on" : "off")
+            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   scene change %.2f ms   exposure %.2f (- =)   contact %@ (c)   denoise %@ (d)",
+                                            r.scene.n, r.frameMs, r.gpuMs, r.encoderMs, r.exposure, r.contact ? "on" : "off", r.denoise ? "on" : "off")
         }
     }
 
@@ -147,6 +148,7 @@ func makeRenderer(_ device: MTLDevice) throws -> Renderer {
     if let x = arg("--direct-rays") { r.directRays = Int(x)! }
     // The contact trial, and the fine grid its rays use (demo/export.py fine). The c key toggles it.
     if args.contains("--contact") { r.contact = true }
+    if args.contains("--no-denoise") { r.denoise = false }
     if let f = arg("--fine") { try r.loadFine(path: f) }
     r.upload()  // again, now that the weights are in: this runs the encoder
     return r

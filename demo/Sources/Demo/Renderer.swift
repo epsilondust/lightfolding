@@ -125,7 +125,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     let depthState: MTLDepthStencilState
     let decodePipeline: MTLComputePipelineState
     let decodePerChannelPipeline: MTLComputePipelineState
-    let tracePipeline: MTLComputePipelineState
+    let tracePipeline: MTLComputePipelineState, denoisePipeline: MTLComputePipelineState
+    /// The denoiser's ping-pong pair: visibility and its variance.
+    var denoiseTex: [MTLTexture] = []
+    /// Edge-aware smoothing of the traced visibility, as mesh_picture does. The d key and --no-denoise turn it off.
+    var denoise = true
     /// A far-field model's traced parts, at the size of the last frame: the near-field rays' hits' emission and
     /// the share of rays that got out, then the small lights' light.
     var nearTex: MTLTexture?, directTex: MTLTexture?
@@ -177,6 +181,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         decodePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "decodePixels")!)
         decodePerChannelPipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "decodePixelsPerChannel")!)
         tracePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "traceNear")!)
+        denoisePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "denoiseNear")!)
         if let p = scene.meshPrefix { mesh = try RoomMesh(device: device, prefix: p) }
         encodeQueue = device.makeCommandQueue()!
         self.scene = scene
@@ -469,6 +474,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             irradiance = device.makeTexture(descriptor: d)!
             nearTex = device.makeTexture(descriptor: d)!
             directTex = device.makeTexture(descriptor: d)!
+            d.pixelFormat = .rg32Float
+            denoiseTex = [device.makeTexture(descriptor: d)!, device.makeTexture(descriptor: d)!]
         }
         let gp = MTLRenderPassDescriptor()
         for i in 0..<3 {
@@ -509,6 +516,16 @@ final class Renderer: NSObject, MTKViewDelegate {
             t.setBuffer(facesBuffer ?? device.makeBuffer(length: 36), offset: 0, index: 1)
             t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask ?? albedo, nearTex, directTex, fineGrid ?? albedo], range: 0..<8)
             t.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+            if denoise {
+                t.setComputePipelineState(denoisePipeline)
+                t.setTextures([gbuffer[0], gbuffer[1], nearTex], range: 0..<3)
+                for (i, var step) in [1, 2, 4, 8].map(Int32.init).enumerated() {
+                    t.setBytes(&step, length: 4, index: 1)
+                    t.setTexture(denoiseTex[(i + 1) % 2], index: 3)
+                    t.setTexture(denoiseTex[i % 2], index: 4)
+                    t.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+                }
+            }
             t.endEncoding()
         }
         if lit {
