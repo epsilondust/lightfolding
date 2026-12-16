@@ -42,10 +42,11 @@ import torch.nn.functional as F
 from PIL import Image, ImageDraw
 
 import procgen
+import reference
 from build_dataset import picture as dataset_picture, render, sync
 from cascades import INTERVAL0
-from reference import (DEV, NORMALS, NearField, code_grid, cosine_rays, first_hit, light_grid, shade, shift,
-                       tonemap, weights, camera_hits)
+from reference import (DEV, NORMALS, cosine_rays, first_hit, shade, shift,
+                       split_lights, teacher_grid, teacher_near, tonemap, weights, camera_hits)
 from scene import SOLID, cornell_box, load_npz
 from train_rung3 import Pyramid, two_pass
 
@@ -85,9 +86,9 @@ class Room:
     def __init__(self, scene, solid, cos):
         self.scene = scene
         self.scale = scene["emission"].max().item()
-        self.L0, self.b, _ = light_grid(scene, solid, cos)
-        lit = dict(scene, emission=scene["emission"] + self.b)
-        self.near = NearField(*code_grid(lit["sigma"], scene["emission"]), lit, self.L0, self.b)
+        split = split_lights(scene)
+        self.L0, self.b = teacher_grid(scene, solid, cos, split)
+        self.near = teacher_near(scene, self.L0, self.b, split)
         self.faces = surface(scene)
 
     def target(self, o, n, K, seed=0):
@@ -202,10 +203,12 @@ class LightRoom:
         assert (colors[0] == 0).all() and len(colors) > 1
         self.id, self.strength = inv.reshape(scene["sigma"].shape[:3]), colors[1:].amax(-1)
         self.color = colors[1:] / self.strength[:, None]  # procgen's own colors, for checks
+        # The small lights are found once in the full room, so every light's trace splits the same way.
+        self.split = split_lights(scene)
         L0, b = [], []
         for i, s in enumerate(self.strength.tolist()):
             one = ((self.id == i + 1).float() * s)[..., None].expand(-1, -1, -1, 3).contiguous()
-            l, bb, _ = light_grid(dict(scene, emission=one), solid, cos)
+            l, bb = teacher_grid(dict(scene, emission=one), solid, cos, self.split)
             L0.append(l)
             b.append(bb)
         self.L0, self.b = torch.stack(L0), torch.stack(b)
@@ -218,8 +221,7 @@ class LightRoom:
         L0 = torch.einsum("lc,ltcxyz->tcxyz", c, self.L0).contiguous()
         b = torch.einsum("lc,lxyzc->xyzc", c, self.b).contiguous()
         scene = dict(self.scene, emission=emission)
-        lit = dict(scene, emission=emission + b)
-        return scene, emission.max().item(), NearField(*code_grid(lit["sigma"], emission), lit, L0, b, self.mask)
+        return scene, emission.max().item(), teacher_near(scene, L0, b, self.split, self.mask)
 
 
 def recolor(rng, count):
@@ -403,7 +405,7 @@ def load_lobes():
 @torch.no_grad()
 def picture(model, lobes, scene, room, path, solid, cos):
     """cascade | decoder | rung 3 lobe model | 4x the decoder's absolute error, with picture rel L1 and brightness."""
-    cas, d = render(scene, room.L0, room.b)
+    cas, d = render(scene, room.L0, room.b, room.near)
     # The decoder needs no near-field rays and no denoiser: it gives each hit point's irradiance directly.
     hit, hit_idx, _, normal, L_cam, T_cam, pos = camera_hits(dict(scene, emission=scene["emission"] + room.b))
     E = torch.zeros(len(hit), 3, device=DEV)
@@ -479,8 +481,8 @@ def contact(count=24, cols=6, family="wide"):
     tiles = []
     for s in range(count):
         scene, p = mix(s, family)
-        L0, b, _ = light_grid(scene, solid, cos)
-        img = Image.fromarray(dataset_picture(scene, L0, b))
+        room = Room(scene, solid, cos)
+        img = Image.fromarray(dataset_picture(scene, room.L0, room.b, room.near))
         kinds = ", ".join(sorted({l["kind"] for l in p["lights"]}))
         text = f"s{s} {p['n']}^3 {len(p['lights'])} lights{' (dominant)' if p['dominant'] is not None else ''}" \
                f"{', open front' if p['open_front'] else ''}{', %d chairs' % len(p['chairs']) if 'chairs' in p else ''}\n{kinds}"
@@ -590,7 +592,7 @@ def compare(tags, P=16384):
     for s in (224, 225):
         scene = procgen.generate(FAMILY, s, N, DEV)[0]
         room = Room(scene, solid, cos)
-        cas, d = render(scene, room.L0, room.b)
+        cas, d = render(scene, room.L0, room.b, room.near)
         hit, hit_idx, _, normal, L_cam, T_cam, pos = camera_hits(dict(scene, emission=scene["emission"] + room.b))
         rgb = [cas]
         for t, m in models.items():
@@ -619,12 +621,20 @@ def main():
                     help="8 rotations and mirrors, or only the 4 mirrors that are exact for the direction grid")
     ap.add_argument("--chairs", type=float, default=0.0,
                     help="share of the wide family's rooms that get FromThinAir chairs; with contact, show chairs rooms")
+    ap.add_argument("--teacher", choices=("direct", "cascade"),
+                    help="the target's light: small lights sampled directly (the default), or the cascade alone, as "
+                         "checkpoints before it were trained. eval takes it from the checkpoint")
     ap.add_argument("--tag", default="")
     ap.add_argument("--rays", type=int, default=K_TRAIN, help="near-field rays per training target, a square")
     ap.add_argument("--loss", choices=("l1", "l2"), default="l2",
                     help="relative L2 over the detached prediction (default), or relative L1 as in the first run")
     ap.add_argument("--tags", nargs="+", default=[""], help="checkpoints for compare, by tag")
     args = ap.parse_args()
+    # Checkpoints without a teacher key learned from the cascade alone, so eval scores them against it.
+    if args.teacher is None and args.cmd == "eval":
+        args.teacher = torch.load(f"out/decoder/model{args.tag}.pt").get("teacher", "cascade")
+    args.teacher = args.teacher or "direct"
+    reference.DIRECT = args.teacher == "direct"
     if args.cmd == "compare":
         compare(args.tags)
         return
@@ -651,7 +661,8 @@ def main():
         os.makedirs("out/decoder", exist_ok=True)
         torch.save({"state": model.state_dict(), "steps": steps, "secs": secs, "rays": args.rays, "loss": args.loss,
                     "points": args.points, "level0": args.level0, "pool": args.pool, "refresh": args.refresh,
-                    "symmetries": args.symmetries, "chairs": args.chairs},
+                    "symmetries": args.symmetries, "chairs": args.chairs,
+                    "teacher": args.teacher},
                    f"out/decoder/model{args.tag}.pt")
         print(f"trained {steps} steps in {secs:.0f} s, {secs / steps * 1e3:.0f} ms/step, "
               f"{t_data / secs:.0%} of the time making targets; saved out/decoder/model{args.tag}.pt")

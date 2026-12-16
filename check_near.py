@@ -3,6 +3,7 @@
 Run:
     uv run python check_near.py          # statistics on a 32^3 room, Cornell, the hero room, and its 512^3 occupancy grid
     uv run python check_near.py time     # timing only, at 9, 16 and 36 rays, 32^3 and 64^3
+    uv run python check_near.py direct   # self-check of the small lights' direct term, in seconds
 
 The kernel draws different random rays from the PyTorch path, so the two can only agree statistically.
 Every comparison is against a PyTorch reference at 256 rays per point, on random surface points.
@@ -14,13 +15,15 @@ import time
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 import procgen
 import reference
 import train_decoder as D
 from build_dataset import sync
-from reference import DEV, NearField, code_grid, weights
-from scene import cornell_box, load_npz
+from reference import (DEV, NORMALS, NearField, brute_irradiance, code_grid, direct_light, radiant, small_lights,
+                       teacher_grid, teacher_near, weights)
+from scene import SOLID, cornell_box, load_npz
 
 P = 32768
 
@@ -106,5 +109,81 @@ def timing():
         print(f"  {n}^3 code_grid: {timed(lambda: code_grid(lit['sigma'], room.scene['emission'])):.2f} ms")
 
 
+def polygon_irradiance(x, nx, corners, L):
+    """Exact irradiance at points x with normals nx from a convex polygon of radiance L, by Lambert's formula.
+
+    Each edge adds its angle as seen from x, times the cosine between the edge's plane and the normal.
+    The polygon must lie wholly above each point's tangent plane, so nothing is clipped.
+    """
+    v = F.normalize(corners[None] - x[:, None], dim=-1)
+    w = v.roll(-1, 1)
+    angle = torch.acos((v * w).sum(-1).clamp(-1, 1))
+    side = (F.normalize(torch.cross(v, w, dim=-1), dim=-1) * nx[:, None]).sum(-1)
+    return (angle * side).sum(-1).abs()[:, None] / 2 * L
+
+
+def check_direct(P=4096):
+    """The direct term against Lambert's exact formula, the kernel against PyTorch, and no double counting.
+
+    The room is an empty 32^3 box with one 2^3 glowing cube floating in it, and the points lie on the floor.
+    From outside a convex cube, every face whose plane a point is in front of is wholly visible, so the cube's
+    light at a floor point is the sum of Lambert's formula over those faces.
+    """
+    n, Le = 32, 8.0
+    sigma = torch.zeros(n, n, n, 3, device=DEV)
+    for axis in range(3):
+        sigma.narrow(axis, 0, 1).fill_(SOLID)
+        sigma.narrow(axis, n - 1, 1).fill_(SOLID)
+    sigma[15:17, 20:22, 15:17] = SOLID
+    emission = torch.zeros_like(sigma)
+    emission[15:17, 20:22, 15:17] = Le
+    scene = {"sigma": sigma, "emission": emission, "albedo": torch.full_like(sigma, 0.5),
+             "eye": torch.tensor([n / 2, n / 2, -float(n)], device=DEV)}
+    g = torch.Generator(device=DEV).manual_seed(0)
+    o = torch.rand(P, 3, device=DEV, generator=g) * (n - 4) + 2
+    o[:, 1] = 1.0
+    up = torch.tensor([0.0, 1.0, 0.0], device=DEV).expand(P, 3)
+    small, faces = small_lights(scene)
+    assert small.sum() == 8 and len(faces[0]) == 24, "the cube should be one small light with 24 open faces"
+
+    # Lambert's formula over the cube's six faces, each counted where the point is in front of its plane.
+    exact = torch.zeros(P, 3, device=DEV)
+    lo, hi = torch.tensor([15.0, 20.0, 15.0], device=DEV), torch.tensor([17.0, 22.0, 17.0], device=DEV)
+    for axis in range(3):
+        for end, sgn in ((lo, -1), (hi, 1)):
+            a, b = [i for i in range(3) if i != axis]
+            corners = torch.zeros(4, 3, device=DEV)
+            corners[:, axis] = end[axis]
+            corners[:, a] = torch.stack([lo[a], hi[a], hi[a], lo[a]])
+            corners[:, b] = torch.stack([lo[b], lo[b], hi[b], hi[b]])
+            front = (o[:, axis] - end[axis]) * sgn > 0
+            exact += polygon_irradiance(o, up, corners, Le) * front[:, None]
+
+    code, f = code_grid(sigma, emission * ~small[..., None])[0], radiant(faces, emission)
+    reference.NEAR_FUSED = False
+    torch_E = direct_light(code, f, o + 1e-3 * up, up, n, 1024)[0]
+    reference.NEAR_FUSED = True
+    kernel_E = direct_light(code, f, o + 1e-3 * up, up, n, 1024)[0]
+    vs_exact = ((kernel_E - exact).abs().sum() / exact.sum()).item()
+    vs_torch = ((kernel_E - torch_E).abs().sum() / torch_E.sum()).item()
+    print(f"direct term at {P} floor points, 1024 rays: rel L1 against Lambert's formula {vs_exact:.4f}, "
+          f"brightness {(kernel_E.sum() / exact.sum()).item():.4f}; kernel against PyTorch, same random numbers {vs_torch:.1e}")
+    assert vs_exact < 0.01 and vs_torch < 1e-4
+
+    # The teacher takes the cube out of the cascade and adds it back by shadow rays. Against brute force on
+    # the full emission, light counted twice would show as a brightness ratio near 2, and light lost as 0.
+    solid, cos = weights()
+    split = (small, faces)
+    L0, b = teacher_grid(scene, solid, cos, split)
+    E = teacher_near(scene, L0, b, split).irradiance(o[:512], up[:512], 256, 1e-3)[0]
+    truth = brute_irradiance(dict(scene, emission=emission + b), o[:512] + 1e-3 * up[:512],
+                             torch.full((512,), 2, device=DEV), torch.ones(512, dtype=torch.bool, device=DEV), 4096)
+    ratio = (E.sum() / truth.sum()).item()
+    print(f"teacher against brute force at 512 floor points: brightness {ratio:.4f}, "
+          f"rel L1 {((E - truth).abs().sum() / truth.sum()).item():.4f}")
+    assert abs(ratio - 1) < 0.03, "the small light is counted twice or lost"
+    print("direct self-check ok")
+
+
 if __name__ == "__main__":
-    timing() if sys.argv[1:] == ["time"] else check()
+    {"time": timing, "direct": check_direct}.get(sys.argv[1] if sys.argv[1:] else "", check)()

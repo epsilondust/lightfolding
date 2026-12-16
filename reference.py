@@ -139,6 +139,7 @@ def cosine_rays(nrm, K, g):
 
 def first_hit(code, o, d, length):
     """Walk each ray's voxels exactly (Amanatides-Woo) up to length, in the grid's own voxel units.
+    length is one number, or one per ray.
 
     Returns the code of the first opaque voxel (0 if none) and that voxel. The start voxel is skipped,
     so a ray can't hit the surface it leaves from.
@@ -152,7 +153,9 @@ def first_hit(code, o, d, length):
     hit = torch.zeros(len(o), dtype=code.dtype, device=DEV)
     hv = torch.zeros_like(i)
     alive = torch.ones(len(o), dtype=torch.bool, device=DEV)
-    for k in range(3 * math.ceil(length) + 3):
+    if len(o) == 0:
+        return hit, hv
+    for k in range(3 * math.ceil(float(torch.as_tensor(length).max())) + 3):
         # Step into the next voxel first, which is what skips the start voxel.
         t, axis = t_max.min(-1)
         i = i.scatter_add(1, axis[:, None], step.gather(1, axis[:, None]))
@@ -167,6 +170,226 @@ def first_hit(code, o, d, length):
         if k % 16 == 15 and not alive.any():
             break
     return hit, hv
+
+
+def small_lights(scene, size=None):
+    """Find the small lights, which are sampled directly instead of through the cascade.
+
+    A light is a group of touching emissive voxels. It counts as small when the longest side of its bounding
+    box is at most size voxels, 3n/32 by default: 3 at 32^3 and 6 at 64^3. That takes in lamps, pendants,
+    hot spots and the smallest boxes, but not panels, windows or pillars. Level 0 sees such a light in only
+    one or two direction texels per probe, and the blend between probes turns that into blotches on nearby walls.
+    Returns a mask of the small lights' voxels, and their exposed faces as (centers, normals, voxels).
+    A face's radiance is its voxel's emission, looked up later, so one split serves any recoloring of the lights.
+    """
+    emission, sigma = scene["emission"], scene["sigma"]
+    n = emission.shape[0]
+    size = size or 3 * n // 32
+    lit = emission.sum(-1) > 0
+    # Label each group by its largest voxel index, spread to touching voxels until nothing changes.
+    lab = torch.where(lit, torch.arange(n ** 3, device=DEV, dtype=torch.float32).reshape(n, n, n), -1.0)
+    while True:
+        new = torch.where(lit, F.max_pool3d(lab[None, None], 3, 1, 1)[0, 0], -1.0)
+        if torch.equal(new, lab):
+            break
+        lab = new
+    v = lit.nonzero()
+    _, group = lab[lit].unique(return_inverse=True)
+    lo = torch.full((int(group.max()) + 1 if len(v) else 0, 3), n, device=DEV).scatter_reduce(0, group[:, None].expand(-1, 3), v, "amin")
+    hi = torch.zeros_like(lo).scatter_reduce(0, group[:, None].expand(-1, 3), v, "amax")
+    sv = v[((hi - lo + 1).max(-1).values <= size)[group]]
+    small = torch.zeros(n, n, n, dtype=torch.bool, device=DEV)
+    small[sv[:, 0], sv[:, 1], sv[:, 2]] = True
+    empty = (sigma == 0).all(-1)
+    centers, normals, voxels = [], [], []
+    for nk in NORMALS.to(DEV):
+        nb = sv + nk.long()
+        ok = ((nb >= 0) & (nb < n)).all(-1)
+        ok[ok.clone()] = empty[nb[ok, 0], nb[ok, 1], nb[ok, 2]]
+        centers.append(sv[ok] + 0.5 + 0.5 * nk)
+        normals.append(nk.expand(int(ok.sum()), 3))
+        voxels.append(sv[ok])
+    return small, (torch.cat(centers).float(), torch.cat(normals).float(), torch.cat(voxels))
+
+
+def face_weights(x, nx, c, fn, lum):
+    """Each face's unshadowed light at points x with normals nx, from its center: the faces' sampling weights.
+
+    A zero normal asks for fluence instead of irradiance, for translucent voxels, and drops the cosine at x.
+    A small floor keeps every face in front reachable, so the estimate stays unbiased near grazing angles.
+    Points are (P, 3) and faces (F, 3). Returns (P, F).
+    """
+    d = c[None] - x[:, None]
+    r2 = (d * d).sum(-1).clamp(min=1e-6)
+    fluence = (nx == 0).all(-1, keepdim=True)
+    cx = torch.where(fluence, r2.sqrt(), (d * nx[:, None]).sum(-1))
+    front = ((d * fn).sum(-1) < 0) & (cx > 0)
+    W = lum * (cx * -(d * fn).sum(-1)).clamp(min=0) / r2 ** 2
+    return W + 1e-3 * W.mean(-1, keepdim=True).clamp(min=1e-12) * front
+
+
+# One GPU thread per point. It walks the faces' weights twice, once for their total and once to pick its
+# strata, then traces one shadow ray per stratum through the code grid. Its random numbers come in from
+# torch's generator, so it computes exactly what the PyTorch path computes, up to float rounding.
+DIRECT_METAL = """
+#include <metal_stdlib>
+using namespace metal;
+
+static float weight(float3 x, float3 nx, bool fluence, float3 c, float3 fn, float lum, float floor_w) {
+    float3 d = c - x;
+    float r2 = max(dot(d, d), 1e-6f);
+    float cx = fluence ? sqrt(r2) : dot(d, nx);
+    float cf = -dot(d, fn);
+    float w = lum * max(cx * cf, 0.0f) / (r2 * r2);
+    return w + ((cf > 0.0f && cx > 0.0f) ? floor_w : 0.0f);
+}
+
+// ip: faces F, rays S, code size nf, code voxels per coarse voxel k.
+kernel void direct_light(device const float* o [[buffer(0)]],
+                         device const float* nrm [[buffer(1)]],
+                         device const uchar* code [[buffer(2)]],
+                         device const float* fc [[buffer(3)]],
+                         device const float* fnr [[buffer(4)]],
+                         device const float* Le [[buffer(5)]],
+                         device const float* u [[buffer(6)]],
+                         device float* E [[buffer(7)]],
+                         device float* var [[buffer(8)]],
+                         device const int* ip [[buffer(9)]],
+                         uint gid [[thread_position_in_grid]]) {
+    int F = ip[0], S = ip[1], nf = ip[2], k = ip[3];
+    float3 x = float3(o[3 * gid], o[3 * gid + 1], o[3 * gid + 2]);
+    float3 nx = float3(nrm[3 * gid], nrm[3 * gid + 1], nrm[3 * gid + 2]);
+    bool fluence = all(nx == 0.0f);
+    // First pass: the plain weights' mean, for the floor, then the total with the floor.
+    float sum = 0.0f;
+    for (int j = 0; j < F; j++) {
+        float3 c = float3(fc[3 * j], fc[3 * j + 1], fc[3 * j + 2]);
+        float3 fn = float3(fnr[3 * j], fnr[3 * j + 1], fnr[3 * j + 2]);
+        sum += weight(x, nx, fluence, c, fn, (Le[3 * j] + Le[3 * j + 1] + Le[3 * j + 2]) / 3.0f, 0.0f);
+    }
+    float floor_w = 1e-3f * max(sum / float(F), 1e-12f);
+    float total = 0.0f;
+    for (int j = 0; j < F; j++) {
+        float3 c = float3(fc[3 * j], fc[3 * j + 1], fc[3 * j + 2]);
+        float3 fn = float3(fnr[3 * j], fnr[3 * j + 1], fnr[3 * j + 2]);
+        total += weight(x, nx, fluence, c, fn, (Le[3 * j] + Le[3 * j + 1] + Le[3 * j + 2]) / 3.0f, floor_w);
+    }
+    float3 acc = float3(0.0f);
+    float mean = 0.0f, m2 = 0.0f;
+    int j = 0;
+    float cdf = 0.0f, wj = 0.0f;
+    bool started = false;
+    for (int s = 0; s < S; s++) {
+        float3 L = float3(0.0f);
+        if (total > 0.0f) {
+            // Stratum s picks the first face whose running total reaches it. The strata rise, so one walk serves all.
+            float target = (float(s) + u[(gid * S + s) * 3]) / float(S) * total;
+            if (!started) {
+                wj = weight(x, nx, fluence, float3(fc[0], fc[1], fc[2]), float3(fnr[0], fnr[1], fnr[2]), (Le[0] + Le[1] + Le[2]) / 3.0f, floor_w);
+                cdf = wj;
+                started = true;
+            }
+            while (cdf < target && j < F - 1) {
+                j++;
+                wj = weight(x, nx, fluence, float3(fc[3 * j], fc[3 * j + 1], fc[3 * j + 2]),
+                            float3(fnr[3 * j], fnr[3 * j + 1], fnr[3 * j + 2]), (Le[3 * j] + Le[3 * j + 1] + Le[3 * j + 2]) / 3.0f, floor_w);
+                cdf += wj;
+            }
+            float3 fn = float3(fnr[3 * j], fnr[3 * j + 1], fnr[3 * j + 2]);
+            float3 jit = float3(u[(gid * S + s) * 3 + 1], u[(gid * S + s) * 3 + 2], 0.0f) - 0.5f;
+            // The jitter's two numbers go to the face's two tangent axes, in axis order.
+            float3 t = abs(fn.x) > 0.5f ? float3(0.0f, jit.x, jit.y) : (abs(fn.y) > 0.5f ? float3(jit.x, 0.0f, jit.y) : float3(jit.x, jit.y, 0.0f));
+            float3 p = float3(fc[3 * j], fc[3 * j + 1], fc[3 * j + 2]) + t;
+            float3 d = p - x;
+            float r = max(length(d), 1e-6f);
+            d /= r;
+            float cx = fluence ? 1.0f : max(dot(d, nx), 0.0f);
+            float w = cx * max(-dot(d, fn), 0.0f) / (r * r) / max(wj / total, 1e-30f);
+            if (w > 0.0f) {
+                // Amanatides-Woo walk, as first_hit does, stopping just short of the face.
+                float3 a = x * float(k);
+                int3 i = int3(floor(a));
+                int3 step = int3(d.x >= 0.0f ? 1 : -1, d.y >= 0.0f ? 1 : -1, d.z >= 0.0f ? 1 : -1);
+                float3 tmax = (float3(i) + float3(step > 0) - a) / d;
+                float3 tdelta = 1.0f / abs(d);
+                float lenf = (r - 1e-3f) * float(k);
+                int walk = 3 * int(ceil(lenf)) + 3;
+                for (int q = 0; q < walk; q++) {
+                    int ax = (tmax.x <= tmax.y && tmax.x <= tmax.z) ? 0 : (tmax.y <= tmax.z ? 1 : 2);
+                    float tt = tmax[ax];
+                    i[ax] += step[ax];
+                    tmax[ax] += tdelta[ax];
+                    if (tt >= lenf || any(i < 0) || any(i >= nf)) break;
+                    if (code[(i.x * nf + i.y) * nf + i.z] > 0) { w = 0.0f; break; }
+                }
+                L = w * float3(Le[3 * j], Le[3 * j + 1], Le[3 * j + 2]);
+            }
+        }
+        acc += L;
+        float m = (L.x + L.y + L.z) / 3.0f;
+        float dm = m - mean;
+        mean += dm / float(s + 1);
+        m2 += dm * (m - mean);
+    }
+    float3 Em = acc / float(S);
+    E[3 * gid] = Em.x;
+    E[3 * gid + 1] = Em.y;
+    E[3 * gid + 2] = Em.z;
+    var[gid] = S > 1 ? m2 / float(S - 1) / float(S) : 0.0f;
+}
+"""
+_DIRECT_LIB = None
+
+
+def direct_light(code, faces, o, nrm, n, S=16, seed=0):
+    """Irradiance at points o with normals nrm from the small lights' faces, by S shadow rays per point.
+
+    faces is (centers, normals, radiance). A face is one voxel square, which emits its voxel's radiance.
+    The faces are picked in proportion to face_weights, by S strata of one walk over them, and each ray goes
+    to a random point on its face. A zero normal gives fluence instead, for translucent voxels.
+    Points are in coarse voxel units of an n^3 grid, and code may be finer, as in NearField.
+    Also returns the variance of each point's mean luminance, as NearField.irradiance does, for the denoiser.
+    """
+    c, fn, Le = faces
+    E, var = torch.zeros(len(o), 3, device=DEV), torch.zeros(len(o), device=DEV)
+    if len(c) == 0 or len(o) == 0:
+        return E, var
+    k = code.shape[0] // n
+    g = torch.Generator(device=DEV).manual_seed(seed)
+    u = torch.rand(len(o), S, 3, device=DEV, generator=g)
+    if NEAR_FUSED and DEV == "mps":
+        global _DIRECT_LIB
+        if _DIRECT_LIB is None:
+            _DIRECT_LIB = torch.mps.compile_shader(DIRECT_METAL)
+        ip = torch.tensor([len(c), S, code.shape[0], k], dtype=torch.int32, device=DEV)
+        _DIRECT_LIB.direct_light(o.float().contiguous(), nrm.float().contiguous(), code.contiguous(), c.contiguous(),
+                                 fn.contiguous(), Le.float().contiguous(), u, E, var, ip, threads=len(o))
+        return E, var
+    lum = Le.mean(-1)
+    for idx in torch.arange(len(o), device=DEV).split(max(1, (1 << 22) // max(len(c), S))):
+        x, nx, ui = o[idx], nrm[idx], u[idx]
+        W = face_weights(x, nx, c, fn, lum)
+        cdf = W.cumsum(-1)
+        total = cdf[:, -1:]
+        j = torch.searchsorted(cdf, ((torch.arange(S, device=DEV) + ui[..., 0]) / S * total).contiguous()).clamp(max=len(c) - 1)
+        pdf = W.gather(1, j) / total.clamp(min=1e-30)
+        # The jitter's two numbers go to the face's two tangent axes, in axis order, as in the kernel.
+        a, j1, j2 = fn[j].abs() > 0.5, ui[..., 1] - 0.5, ui[..., 2] - 0.5
+        t = torch.stack([torch.where(a[..., 0], 0, j1), torch.where(a[..., 0], j1, torch.where(a[..., 1], 0, j2)),
+                         torch.where(a[..., 2], 0, j2)], -1)
+        xs = x[:, None].expand(-1, S, -1)
+        d = c[j] + t - xs
+        r = d.norm(dim=-1).clamp(min=1e-6)
+        d = d / r[..., None]
+        cx = torch.where((nx == 0).all(-1, keepdim=True), 1.0, (d * nx[:, None]).sum(-1).clamp(min=0))
+        w = torch.where(total > 0, cx * (-(d * fn[j]).sum(-1)).clamp(min=0) / r ** 2 / pdf.clamp(min=1e-30), 0)
+        live = w > 0
+        # The ray stops just short of the face, so only something in between can block it.
+        w[live] *= first_hit(code, xs[live] * k, d[live], (r[live] - 1e-3) * k)[0] == 0
+        L = Le[j] * w[..., None]
+        E[idx] = L.mean(1)
+        var[idx] = L.mean(-1).var(1) / S
+    return E, var
 
 
 def far_light(L0f, valid, N, x, d):
@@ -374,6 +597,40 @@ kernel void near_field(device const float* o [[buffer(0)]],
 _NEAR_LIB = None
 # NearField.irradiance uses the Metal kernel on MPS unless this is False. The PyTorch path stays as the reference.
 NEAR_FUSED = True
+# The training teacher samples small lights directly, as small_lights picks them. False restores the
+# cascade-only teacher that earlier checkpoints were trained on, so they can still be scored on their own terms.
+DIRECT = True
+
+
+def split_lights(scene):
+    """small_lights for the teacher, or (None, None) when DIRECT is off."""
+    return small_lights(scene) if DIRECT else (None, None)
+
+
+def radiant(faces, emission):
+    """small_lights' faces with their radiance read from emission: (centers, normals, radiance)."""
+    c, fn, v = faces
+    return c, fn, emission[v[:, 0], v[:, 1], v[:, 2]]
+
+
+def teacher_grid(scene, solid, cos, split):
+    """light_grid for the teacher: (L0, b). The split's small lights leave the cascade, and their light reaches
+    the bounce by shadow rays instead, so it is counted once."""
+    small, faces = split
+    if small is None:
+        return light_grid(scene, solid, cos)[:2]
+    rest = scene["emission"] * ~small[..., None]
+    code, f = code_grid(scene["sigma"], rest)[0], radiant(faces, scene["emission"])
+    direct = lambda o, nrm: direct_light(code, f, o, nrm, rest.shape[0])[0]
+    return light_grid(dict(scene, emission=rest), solid, cos, direct=direct)[:2]
+
+
+def teacher_near(scene, L0, b, split, mask=None):
+    """The teacher's NearField for teacher_grid's L0 and b. It adds the split's small lights by shadow rays."""
+    small, faces = split
+    rest = scene["emission"] if small is None else scene["emission"] * ~small[..., None]
+    lit = dict(scene, emission=rest + b)
+    return NearField(*code_grid(lit["sigma"], rest), lit, L0, b, mask, None if small is None else radiant(faces, scene["emission"]))
 
 
 class NearField:
@@ -387,8 +644,9 @@ class NearField:
     The room has none. Carry transmittance along the short rays when a scene with glass needs it.
     """
 
-    def __init__(self, code, palette, lit, L0, bounce, lit_mask=None):
-        self.n = lit["sigma"].shape[0]
+    def __init__(self, code, palette, lit, L0, bounce, lit_mask=None, direct=None):
+        # direct is small lights' faces as (centers, normals, radiance), which irradiance adds by shadow rays.
+        self.n, self.direct = lit["sigma"].shape[0], direct
         self.code, self.palette, self.k = code, palette, code.shape[0] // self.n
         self.L0f = L0.permute(2, 3, 4, 0, 1).reshape(-1, 3).contiguous()
         self.valid = (lit["sigma"] < SOLID).any(-1).flatten().float()
@@ -409,9 +667,17 @@ class NearField:
 
         eps is the start offset along the normal, which keeps a ray from starting inside its own surface.
         Also returns the variance of each point's mean luminance (the mean of r, g, b), from its own rays.
+        With direct faces, it adds their light by K / 4 shadow rays, at least 4.
         """
-        if NEAR_FUSED and DEV == "mps":
-            return self.irradiance_fused(o, nrm, K, eps, seed)
+        near = self.irradiance_fused if NEAR_FUSED and DEV == "mps" else self.irradiance_torch
+        E, var = near(o, nrm, K, eps, seed)
+        if self.direct is not None:
+            Ed, vd = direct_light(self.code, self.direct, o + eps * nrm, nrm, self.n, max(4, K // 4), seed + 7919)
+            E, var = E + Ed, var + vd
+        return E, var
+
+    def irradiance_torch(self, o, nrm, K, eps, seed=0):
+        """The near field alone in plain PyTorch, the reference for the kernel."""
         g = torch.Generator(device=DEV).manual_seed(seed)
         E = torch.empty(len(o), 3, device=DEV)
         var = torch.empty(len(o), device=DEV)
@@ -530,15 +796,17 @@ def mesh_picture(path, near, res, key, eye, smooth=True, K=16):
     return rgb.reshape(res, f, res, f, 3).mean((1, 3)).reshape(-1, 3)
 
 
-def light_grid(scene, solid, cos, keep_traced=False):
+def light_grid(scene, solid, cos, keep_traced=False, direct=None):
     """The merged level 0 with one bounce: returns L0 (texels, 3, n, n, n), the bounce field, and pass 2's levels.
     Pass 2's raw levels come back only with keep_traced, and are None otherwise.
 
     Pass 1 merges the scene's own light, and its level 0 gives the bounce. Pass 2 adds the bounce to the
     scene's own emission and merges again. The check and the brute force take that emission field as
     given, so their errors stay separate from the bounce check's.
+    direct, if given, maps surface points and normals to the irradiance from lights the scene leaves out,
+    the small lights of small_lights. Their light then still reaches the bounce.
     """
-    b = bounce(scene, cascades.exact_merge(scene)[0], solid, cos)
+    b = bounce(scene, cascades.exact_merge(scene)[0], solid, cos, direct)
     lit = dict(scene, emission=scene["emission"] + b)
     L0 = cascades.exact_merge(lit)[0][:, :3].contiguous()
     # The fused merge never stores the raw intervals, so pass 2's are traced again only when asked for.
@@ -581,8 +849,10 @@ def shift(a, n):
     return out
 
 
-def bounce(scene, merged0, solid, cos):
-    """One bounce of light from a merged level 0, as extra isotropic emission per voxel."""
+def bounce(scene, merged0, solid, cos, direct=None):
+    """One bounce of light from a merged level 0, as extra isotropic emission per voxel.
+    direct, if given, adds light from lights outside the merge: irradiance at each exposed face's center,
+    and fluence at each translucent voxel's center, asked for with a zero normal."""
     sig, alb = scene["sigma"], scene["albedo"]
     opaque, empty = (sig >= SOLID).all(-1), (sig == 0).all(-1)
     m = merged0[:, :3]
@@ -590,11 +860,23 @@ def bounce(scene, merged0, solid, cos):
     E = torch.einsum("kd,dcxyz->kxyzc", cos.to(DEV), m)
     total = torch.zeros_like(alb)
     faces = torch.zeros(sig.shape[:3], device=DEV)
+    at, toward = [], []
     for k, n in enumerate(NORMALS.long().tolist()):
         # The face of voxel v with normal n borders voxel v + n, whose probe sees what that face sees.
         exposed = opaque & shift(empty, n)
         total += shift(E[k], n) * exposed[..., None]
+        if direct is not None:
+            at.append(exposed.nonzero())
+            toward.append(torch.tensor(n, device=DEV, dtype=torch.float32).expand(len(at[-1]), 3))
         faces += exposed
+    fluence = torch.einsum("d,dcxyz->xyzc", solid.to(DEV), m)
+    if direct is not None:
+        # All points go in one call, since the PyTorch path's cost is mostly per call, not per ray.
+        med = (~opaque & ~empty).nonzero()
+        v, nk = torch.cat(at + [med]), torch.cat(toward + [torch.zeros(len(med), 3, device=DEV)])
+        D, f = direct(v + 0.5 + (0.5 + 1e-3) * nk, nk), len(v) - len(med)
+        total.index_put_((v[:f, 0], v[:f, 1], v[:f, 2]), D[:f], accumulate=True)
+        fluence.index_put_((med[:, 0], med[:, 1], med[:, 2]), D[f:], accumulate=True)
     # shortcut: the march's emission is isotropic per voxel, so a voxel glows with the mean over its
     # exposed faces in every direction, while a real surface emits from each face on its own side only.
     # Upgrade to per-face emission if light bleeding around edges and corners matters.
@@ -602,7 +884,6 @@ def bounce(scene, merged0, solid, cos):
     # A translucent voxel scatters isotropically. With sigma as total extinction and albedo as
     # single-scattering albedo, a source term of albedo * fluence / 4 pi makes the march's
     # L += T * alpha * emission the exact in-scattering integral over each step.
-    fluence = torch.einsum("d,dcxyz->xyzc", solid.to(DEV), m)
     medium = alb * fluence / (4 * math.pi)
     return torch.where((~opaque & ~empty)[..., None], medium, surface)
 

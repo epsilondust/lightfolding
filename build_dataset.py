@@ -11,6 +11,9 @@ bounce, merge again. Shards of up to 32 rooms go to data/<family>/shard_<first s
     valid                    (rooms, n, n, n) bool, the probes outside solids, as the merge masks them
     params                   a list of the generator's parameters, one dict per room
 --contact renders 8 rooms of the family as voxel pictures instead, to out/procgen/contact_<family>.png.
+The pictures are lit by the training teacher, which samples small lights directly; --teacher cascade gives
+the cascade-only light of earlier runs. The shards keep the cascade-only L0, since a direct split would
+need each room's small-light faces stored beside it.
 """
 
 import argparse
@@ -23,7 +26,9 @@ import torch
 from PIL import Image
 
 import procgen
-from reference import DEV, NORMALS, NearField, camera_hits, code_grid, denoise, light_grid, shade, tonemap, weights
+import reference
+from reference import (DEV, NORMALS, NearField, camera_hits, code_grid, denoise, light_grid, shade, split_lights,
+                       teacher_grid, teacher_near, tonemap, weights)
 from scene import SOLID
 
 SHARD = 32
@@ -33,12 +38,13 @@ def sync():
     torch.mps.synchronize() if DEV == "mps" else None
 
 
-def render(scene, L0, b):
+def render(scene, L0, b, near=None):
     """The voxel picture lit by L0, as reference.py makes it: near field at 64 rays, denoised.
+    near is the room's own near field, such as the teacher's. Without one, L0 is taken to carry all the light.
     Returns linear RGB per pixel and the mask of diffuse pixels, the ones error is measured on."""
     lit = dict(scene, emission=scene["emission"] + b)
     hit, hit_idx, _, normal, L_cam, T_cam, pos = camera_hits(lit)
-    near = NearField(*code_grid(lit["sigma"], scene["emission"]), lit, L0, b)
+    near = near or NearField(*code_grid(lit["sigma"], scene["emission"]), lit, L0, b)
     nrm = NORMALS.to(DEV)[normal]
     E, var = torch.zeros(len(hit), 3, device=DEV), torch.zeros(len(hit), device=DEV)
     E[hit], var[hit] = near.irradiance(pos[hit], nrm[hit], 64, 1e-3)
@@ -50,8 +56,8 @@ def render(scene, L0, b):
     return L_cam + T_cam * rgb, diffuse
 
 
-def picture(scene, L0, b):
-    rgb, diffuse = render(scene, L0, b)
+def picture(scene, L0, b, near=None):
+    rgb, diffuse = render(scene, L0, b, near)
     # Each tile is exposed on its own, since the rooms differ a lot in brightness.
     return tonemap(rgb, torch.quantile(rgb[diffuse].max(-1).values, 0.99), math.isqrt(len(rgb)))
 
@@ -63,15 +69,19 @@ def main():
     ap.add_argument("--seed", type=int, default=0, help="first room's seed; rooms use seed, seed + 1, ...")
     ap.add_argument("--n", type=int, default=32)
     ap.add_argument("--contact", action="store_true", help="render 8 rooms to a contact sheet instead")
+    ap.add_argument("--teacher", choices=("direct", "cascade"), default="direct",
+                    help="light the contact sheet with small lights sampled directly, or by the cascade alone")
     args = ap.parse_args()
+    reference.DIRECT = args.teacher == "direct"
     solid, cos = weights()
 
     if args.contact:
         tiles = []
         for s in range(args.seed, args.seed + 8):
             scene, _ = procgen.generate(args.family, s, args.n, DEV)
-            L0, b, _ = light_grid(scene, solid, cos)
-            tiles.append(picture(scene, L0, b))
+            split = split_lights(scene)
+            L0, b = teacher_grid(scene, solid, cos, split)
+            tiles.append(picture(scene, L0, b, teacher_near(scene, L0, b, split)))
         sheet = np.concatenate([np.concatenate(tiles[:4], 1), np.concatenate(tiles[4:], 1)], 0)
         os.makedirs("out/procgen", exist_ok=True)
         path = f"out/procgen/contact_{args.family}.png"
