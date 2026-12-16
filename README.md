@@ -62,7 +62,7 @@ Training is still early. After a 40,000-step training run of about two hours, th
 | A combination of features held out from training | 0.19 | 0.21 |
 | A 64³ starter room | 0.30 | 0.26 |
 | A Cornell box | 0.37 | 0.44 |
-| The living room above, shaded on its meshes | 0.79 | 0.81 |
+| The living room above, shaded on its meshes | 0.78 | 0.81 |
 
 The numbers are relative L1 error against the exact cascade, where lower is better.
 
