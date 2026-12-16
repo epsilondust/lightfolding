@@ -232,3 +232,72 @@ Make `one` the new default. It ties `none` on accuracy and on shadow edges, it c
 `none` is the fallback. If the first 1-hour run shows `one` and `none` still tied, switch to `none`: it is another 33% cheaper per step and 36% cheaper in the conv net at 64³.
 
 The flag's default is still `full`. The change to `one` is a one-word edit, left for approval.
+
+## Per-channel step and the late color (Dec 15)
+
+This profiles `--arch perchannel` for the planned run: `--chairs 0.5`, `--level0 one`, 32k points per step. No real training was run, only short overfits on one room. Times were taken on an idle GPU. Later, another process shared the GPU and every time went up, though the ratios held.
+
+### Where the per-channel step went
+
+| | joint 32³ | per-channel 32³ | joint 64³ | per-channel 64³ |
+|---|---|---|---|---|
+| whole step | 30 ms | 65 ms | 182 ms | 272 ms |
+| encoder forward and backward | 26 | 37 | 179 | 245 |
+| decoder forward and backward, encoder features fixed | 1.7 | 21.3 | 1.7 | 21.4 |
+
+- **The decoder's 21 ms was an MPS slow path.** A small MLP's backward pass slows sharply past about 32k rows. Its 98k rows (32k points × 3 channels) took 21 ms in one call and 5.7 ms in three. `run_mlp` now splits any MLP call into 32k-row chunks. That gives the same result and serves both architectures.
+- **The encoder is the wall, in MPS's 3D convolution.** None of these helped:
+  - fp16 autocast was slower, and bf16 tied fp32;
+  - `channels_last_3d` was about 50% slower;
+  - writing each 3 × 3 × 3 conv as one 2D conv over stacked depth slices tied conv3d, and as three 2D convs it was 2.3 times slower;
+  - grouped convs with shared weights saved about 15% over the batch of three.
+  
+  A 64³ conv at 32 channels takes 40 ms forward and backward, about 1 TFLOP/s, or 8% of the GPU's fp32 peak. The cost hardly depends on the channel count, so a batch of three costs about three times one. Only a custom Metal kernel would get past this.
+- **The level-1 channel trunk was the rest.** `--channel-start 2` starts the per-channel trunk at level 2, with the density trunk alone below it.
+
+### Step times after
+
+| level0 one, 32k points | 32³ | 64³ |
+|---|---|---|
+| joint | 30 ms | 183 ms |
+| per-channel, before | 65 ms | 272 ms |
+| per-channel, channel start 1 | 48 ms | 254 ms |
+| per-channel, channel start 2 | 37 ms | 179 ms |
+
+With `--chairs 0.5`, 52% of rooms are 64³. Counting about 16 ms per step for targets and room refreshes, that gives:
+
+| | steps per hour |
+|---|---|
+| per-channel, before | 19,000 |
+| per-channel, channel start 1 | 21,000 |
+| per-channel, channel start 2 | 28,000 |
+| joint | 29,000 |
+
+### The late color was the output's starting brightness
+
+These are 2000-step overfits on one recolored chairs room at 32³, with target chroma 0.47. Rung 3's room flatters the joint network, because its light colors never change.
+
+| variant | rel L1 at 2000 | chroma | color appears |
+|---|---|---|---|
+| joint | 0.078 | 0.46 | from the start |
+| per-channel, as committed | 0.162 | 0.35 | about step 1500 |
+| zero-initialized guide | 0.322 | 0.00 | never |
+| channel start 2 | 1.000, output zero | 0.00 | never |
+| lr 2e-3, either start | 1.000, output zero | 0.00 | never |
+| leaky ReLU in the MLP | 0.260 | 0.10 | barely |
+| **output bias init, start 1** | **0.092** | **0.45** | **about step 750** |
+| **output bias init, start 2** | **0.104** | **0.45** | **about step 1100** |
+
+The decoder started at softplus(0), which is 0.69 of the room's scale. A typical training room's mean irradiance is 0.044 of its scale, the median over 12 recolored rooms. So the output started 16 times too bright. The per-channel network then sat gray for a long time, or its output collapsed to zero. `PerChannel` now starts its output bias at softplus⁻¹(0.05). No per-channel checkpoint exists yet, so this changes no saved behavior.
+
+### More decoder work per encoder pass doesn't help
+
+At an equal 60 s on the same room, with channel start 2:
+
+| setting | encoder steps | rel L1 |
+|---|---|---|
+| 32k points | 881 | 0.330 |
+| 128k points | 526 | 0.355 |
+| 32k points plus 2 decoder-only updates per encoder pass | 606 | 0.347 |
+
+None had found color yet at 60 s. In every case the encoder steps were what counted.

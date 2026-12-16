@@ -104,6 +104,13 @@ class Room:
         return (first_hit(self.near.code, a, d, INTERVAL0)[0] > 0).float().reshape(-1, K).mean(1)
 
 
+def run_mlp(mlp, x, rows=32768):
+    """mlp over the rows of x, at most rows at a time. On MPS a small MLP's backward pass slows sharply past
+    about 32k rows: 98k rows took 21 ms in one call and 5.7 ms in three. The result is the same."""
+    x = x.reshape(-1, x.shape[-1])
+    return torch.cat([mlp(c) for c in x.split(rows)]) if len(x) > rows else mlp(x)
+
+
 class Decoder(nn.Module):
     """The encoder writes feature volumes once per scene. decode reads them per point."""
 
@@ -141,7 +148,7 @@ class Decoder(nn.Module):
     def decode(self, feats, o, n, scale):
         g = (o / (feats[0].shape[-1]) * 2 - 1).flip(-1).reshape(1, -1, 1, 1, 3)
         f = [F.grid_sample(v, g, align_corners=False, padding_mode="border").reshape(FEAT, -1).T for v in feats]
-        return scale * F.softplus(self.mlp(torch.cat(f + [n, o - o.floor()], -1)))
+        return scale * F.softplus(run_mlp(self.mlp, torch.cat(f + [n, o - o.floor()], -1)))
 
     def flops(self):
         """Multiply-adds times 2 per point in the MLP, plus 8 corner weights times the features for trilinear reads."""
@@ -163,24 +170,30 @@ class PerChannel(nn.Module):
     H in the decoder's hidden layers. They keep the per-pixel cost near the joint network's.
     On MPS a 3D convolution costs about the same at 16 channels as at 32, even pointwise, so a batch of three
     at full resolution costs about three times the joint network. So only the density trunk works at full
-    resolution, and level0 applies to it alone. Level 0's features come from it, the same for every channel:
-    contact shadows are geometry. The channel trunk starts at level 1, on emission and albedo averaged over
-    2 x 2 x 2 voxels, where a batch of three costs an eighth as much.
+    resolution, and level0 applies to it alone. Levels below first take their features from it, the same for every
+    channel: contact shadows are geometry. The channel trunk starts at level first, on emission and albedo averaged
+    to that level's spacing, where a batch of three costs an eighth as much per level. first = 2 makes the step
+    as fast as the joint network's, at some cost in accuracy; see notes/decoder-training-profile.md.
+    The output starts at INIT_OUT of the room's scale, near a typical room's mean irradiance. Starting at softplus(0),
+    16 times too bright, left the output gray for over 1000 steps, or collapsed it to zero.
     """
 
-    def __init__(self, C=16, D=16, FC=8, H=40, level0="full"):
+    INIT_OUT = 0.05  # median over 12 recolored training rooms of mean irradiance over scale: 0.044
+
+    def __init__(self, C=16, D=16, FC=8, H=40, level0="full", first=1):
         super().__init__()
-        self.level0, self.nb0, self.fc = level0, {"full": 2, "one": 1, "none": 0}[level0], FC
+        self.level0, self.nb0, self.fc, self.first = level0, {"full": 2, "one": 1, "none": 0}[level0], FC, first
         self.dstem = nn.Conv3d(1, D, 3, padding=1)
         self.dconvs = nn.ModuleList(nn.Conv3d(D, D, 3, padding=1) for _ in range(4))
         self.ddown = nn.Conv3d(D, D, 2, stride=2)
-        self.head0 = nn.Conv3d(D, FC, 1)
+        self.dheads = nn.ModuleList(nn.Conv3d(D, FC, 1) for _ in range(first))
         self.stem = nn.Conv3d(2 + D, C, 3, padding=1)
         self.convs = nn.ModuleList(nn.Conv3d(C, C, 3, padding=1) for _ in range(4))
         self.down = nn.Conv3d(C, C, 2, stride=2)
         self.guide = nn.Conv3d(D, C, 1)
         self.head = nn.Conv3d(C + D, FC, 1)
         self.mlp = nn.Sequential(nn.Linear(LEVELS * FC + 6, H), nn.ReLU(), nn.Linear(H, H), nn.ReLU(), nn.Linear(H, 1))
+        nn.init.constant_(self.mlp[-1].bias, math.log(math.expm1(self.INIT_OUT)))
 
     def trunk(self, h, convs, i):
         nb = self.nb0 if i == 0 else 2
@@ -193,13 +206,16 @@ class PerChannel(nn.Module):
         # One density pass when sigma is gray, else one per channel. Either way it lines up with the channel batch.
         sig = sig[..., :1] if (sig == sig[..., :1]).all() else sig
         d = self.trunk(F.relu(self.dstem(sig.permute(3, 0, 1, 2)[:, None])), self.dconvs, 0)
-        feats = [self.head0(d).expand(3, -1, -1, -1, -1)]
-        # Each channel's emission and albedo at level 1's spacing, as a batch of three: (3, 2, n/2, n/2, n/2).
-        x = F.avg_pool3d(torch.stack([scene["emission"] / scale, scene["albedo"]]).permute(4, 0, 1, 2, 3), 2)
+        feats = [self.dheads[0](d).expand(3, -1, -1, -1, -1)]
+        # Each channel's emission and albedo at the first channel level's spacing, as a batch of three.
+        x = F.avg_pool3d(torch.stack([scene["emission"] / scale, scene["albedo"]]).permute(4, 0, 1, 2, 3), 2 ** self.first)
         for i in range(1, LEVELS):
             d = self.trunk(F.relu(self.ddown(d)), self.dconvs, i)
+            if i < self.first:
+                feats.append(self.dheads[i](d).expand(3, -1, -1, -1, -1))
+                continue
             de = d.expand(3, -1, -1, -1, -1)
-            h = F.relu(self.stem(torch.cat([x, de], 1))) if i == 1 else F.relu(self.down(h))
+            h = F.relu(self.stem(torch.cat([x, de], 1))) if i == self.first else F.relu(self.down(h))
             h = self.trunk(h + self.guide(d), self.convs, i)
             feats.append(self.head(torch.cat([h, de], 1)))
         return feats
@@ -211,7 +227,7 @@ class PerChannel(nn.Module):
         g = (o / (feats[0].shape[-1]) * 2 - 1).flip(-1).reshape(1, -1, 1, 1, 3).expand(3, -1, -1, -1, -1)
         f = [F.grid_sample(v, g, align_corners=False, padding_mode="border").reshape(3, self.fc, -1).transpose(1, 2) for v in feats]
         x = torch.cat(f + [torch.cat([n, o - o.floor()], -1).expand(3, -1, -1)], -1)
-        return scale * F.softplus(self.mlp(x)[..., 0].T)
+        return scale * F.softplus(run_mlp(self.mlp, x).reshape(3, -1).T)
 
     def flops(self):
         """As Decoder.flops, for all three channels."""
@@ -647,7 +663,7 @@ def check(P=16384):
               f"{rel_l1(y, yr).item():.4f}, brightness {(y.sum() / yr.sum()).item():.4f}")
 
 
-def overfit(steps, loss_name, arch="joint"):
+def overfit(steps, loss_name, arch="joint", level0="full", channel_start=1):
     """Train on one room's fixed points until the decoder fits them: the gate before the full run."""
     solid, cos = weights()
     seed = next(s for s in range(100) if len(procgen.generate(FAMILY, s, N)[1]["blockers"]) >= 4)
@@ -655,7 +671,7 @@ def overfit(steps, loss_name, arch="joint"):
     g = torch.Generator(device=DEV).manual_seed(0)
     o, n = sample_faces(room.faces, 65536, g)
     y = room.target(o, n, K_EVAL)
-    model = ARCHS[arch]().to(DEV)
+    model = build(arch, level0, channel_start).to(DEV)
     opt = torch.optim.Adam(model.parameters(), lr=5e-4)
     t0 = time.time()
     for step in range(1, steps + 1):
@@ -677,9 +693,13 @@ def overfit(steps, loss_name, arch="joint"):
           f"noise floor (a second target) {rel_l1(y2, y):.4f}, chroma {chroma(p):.3f} against the target's {chroma(y):.3f}")
 
 
+def build(arch, level0, channel_start=1):
+    return Decoder(level0=level0) if arch == "joint" else PerChannel(level0=level0, first=channel_start)
+
+
 def load(tag):
     ck = torch.load(f"out/decoder/model{tag}.pt")
-    model = ARCHS[ck.get("arch", "joint")](level0=ck.get("level0", "full")).to(DEV)
+    model = build(ck.get("arch", "joint"), ck.get("level0", "full"), ck.get("channel_start", 1)).to(DEV)
     model.load_state_dict(ck["state"])
     return model.eval()
 
@@ -746,6 +766,8 @@ def main():
     ap.add_argument("--arch", choices=tuple(ARCHS), default="joint",
                     help="joint: one network over all nine input channels. perchannel: one network per color channel, "
                          "with shared weights and a shared density trunk; see PerChannel")
+    ap.add_argument("--channel-start", type=int, choices=(1, 2), default=1,
+                    help="perchannel: the first level of the per-channel trunk. 2 is about 30%% faster at 64^3")
     ap.add_argument("--teacher", choices=("direct", "cascade"),
                     help="the target's light: small lights sampled directly (the default), or the cascade alone, as "
                          "checkpoints before it were trained. eval takes it from the checkpoint")
@@ -775,11 +797,11 @@ def main():
         check()
         return
     if args.cmd == "overfit":
-        overfit(args.steps, args.loss, args.arch)
+        overfit(args.steps, args.loss, args.arch, args.level0, args.channel_start)
         return
     if args.cmd == "train":
         solid, cos = weights()
-        model = ARCHS[args.arch](level0=args.level0).to(DEV)
+        model = build(args.arch, args.level0, args.channel_start).to(DEV)
         tiers = make_tiers(solid, cos)
         pool = Pool(train_scenes(), args.pool, args.refresh, solid, cos, args.symmetries)
         steps, secs, t_data = train_loop(model, pool, args.minutes, args.points, args.rays, args.loss, tier_rooms(tiers))
@@ -787,6 +809,7 @@ def main():
         torch.save({"state": model.state_dict(), "steps": steps, "secs": secs, "rays": args.rays, "loss": args.loss,
                     "points": args.points, "level0": args.level0, "pool": args.pool, "refresh": args.refresh,
                     "symmetries": args.symmetries, "chairs": args.chairs, "arch": args.arch,
+                    "channel_start": args.channel_start,
                     "teacher": args.teacher},
                    f"out/decoder/model{args.tag}.pt")
         print(f"trained {steps} steps in {secs:.0f} s, {secs / steps * 1e3:.0f} ms/step, "
