@@ -210,7 +210,7 @@ The app's visibility still matches PyTorch's `NearField` to a mean difference of
 
 The contact rays now cost about 10 ms at 16 rays. The rest of the frame is the decoder, at 8.3 ms, and the denoiser, at 2.7 ms.
 
-A scene change now takes 13.0 ms, up from 11.5 ms, because it also stamps the fine grid and its mask.
+The frame stamps the fine grid and its mask itself, in its own command buffer, on frames where a piece has moved. That costs about 1.5 ms. The first version stamped them with the scene change instead, which runs behind the feature encoder. That left the contact shadows a few frames behind the meshes during a drag.
 
 Tracing at half resolution and upsampling through the denoiser would cut the rays by 4×. The denoised V is smooth enough for that. Its silhouettes would need an edge-aware upsample.
 

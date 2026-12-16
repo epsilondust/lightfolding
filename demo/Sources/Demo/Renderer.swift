@@ -144,9 +144,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     var contact = false
     /// The contact rays' fine grid, from living_room.py --fine and --fine: the file's grid of base and owners, the
     /// grid stamped at the pieces' current places at each scene change, and its mask of voxels that hold anything.
-    /// shortcut: the stamp rewrites the grid the frames read, so a frame mid-drag can mix two places; double-buffer
-    /// it if that shows.
+    /// The frame stamps it itself when a piece has moved, not the scene change, which runs behind the encoder and
+    /// would leave the contact shadows a few frames behind the meshes. fineShift is what it was last stamped with.
     var fineSource: MTLTexture?, fineGrid: MTLTexture?, fineMask: MTLTexture?
+    var fineShift: [SIMD4<Int32>] = []
     let stampFinePipeline: MTLComputePipelineState, maskFinePipeline: MTLComputePipelineState
     var irradiance: MTLTexture?  // decodePixels' output, at the size of the last frame
     lazy var packedMLP: (weights: MTLBuffer, biases: MTLBuffer)? = weights.map(packMLP)
@@ -238,23 +239,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setBuffers([room.emission, room.albedo, room.sprites], offsets: [0, 0, 0], range: 3..<6)
         enc.setTextures([set.albedo, set.emission], range: 0..<2)
         enc.dispatchThreads(MTLSize(width: n, height: n, depth: n), threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
-        if let src = fineSource, let fine = fineGrid, let mask = fineMask {
-            // The fine grid with each piece moved by as much as its box, then its mask.
-            var k = Int32(src.width / n), count = Int32(scene.boxes.count)
-            var shift = scene.boxes.indices.map { SIMD4<Int32>((scene.boxes[$0].lo &- scene.origins[$0]) &* k, 0) }
-            enc.setComputePipelineState(stampFinePipeline)
-            enc.setBytes(&shift, length: MemoryLayout<SIMD4<Int32>>.stride * max(shift.count, 1), index: 0)
-            enc.setBytes(&count, length: 4, index: 1)
-            enc.setTextures([src, fine], range: 0..<2)
-            enc.dispatchThreads(MTLSize(width: fine.width, height: fine.width, depth: fine.width),
-                                threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 4))
-            enc.setComputePipelineState(maskFinePipeline)
-            var b = Int32(fine.width / mask.width)
-            enc.setBytes(&b, length: 4, index: 0)
-            enc.setTextures([fine, mask], range: 0..<2)
-            enc.dispatchThreads(MTLSize(width: mask.width, height: mask.width, depth: mask.width),
-                                threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
-        }
         enc.endEncoding()
         if useEncoder { encoder!.encode(to: cb, into: set.features) }
         // MPSGraph spreads its work over command buffers of its own, so their GPU timestamps miss most of it.
@@ -536,6 +520,29 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.drawPrimitives(type: .triangle, vertexStart: d.first, vertexCount: d.count)
         }
         enc.endEncoding()
+        if lit && u.contact == 1, let src = fineSource, let fine = fineGrid, let mask = fineMask {
+            // The fine grid with each piece moved by as much as its box, then its mask, in the frame's own
+            // command buffer, so the contact rays move with the meshes. About 1.5 ms, on frames where a piece moved.
+            var k = Int32(src.width / scene.n), count = Int32(scene.boxes.count)
+            var shift = scene.boxes.indices.map { SIMD4<Int32>((scene.boxes[$0].lo &- scene.origins[$0]) &* k, 0) }
+            if shift != fineShift {
+                fineShift = shift
+                let enc = cb.makeComputeCommandEncoder()!
+                enc.setComputePipelineState(stampFinePipeline)
+                enc.setBytes(&shift, length: MemoryLayout<SIMD4<Int32>>.stride * max(shift.count, 1), index: 0)
+                enc.setBytes(&count, length: 4, index: 1)
+                enc.setTextures([src, fine], range: 0..<2)
+                enc.dispatchThreads(MTLSize(width: fine.width, height: fine.width, depth: fine.width),
+                                    threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 4))
+                enc.setComputePipelineState(maskFinePipeline)
+                var b = Int32(fine.width / mask.width)
+                enc.setBytes(&b, length: 4, index: 0)
+                enc.setTextures([fine, mask], range: 0..<2)
+                enc.dispatchThreads(MTLSize(width: mask.width, height: mask.width, depth: mask.width),
+                                    threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
+                enc.endEncoding()
+            }
+        }
         if lit && (u.far == 1 || u.contact == 1) {
             // A far-field model's traced parts first, or the contact rays, one thread per pixel.
             let t = cb.makeComputeCommandEncoder()!
