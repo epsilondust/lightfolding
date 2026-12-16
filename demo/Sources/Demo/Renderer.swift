@@ -31,6 +31,7 @@ struct Uniforms {
     var up: SIMD3<Float>, scale: Float
     var mode: Int32 = 0, lit: Int32 = 0
     var mlp: (Int32, Int32, Int32, Int32, Int32, Int32) = (0, 0, 0, 0, 0, 0)
+    var perChannel: Int32 = 0, pad: (Int32, Int32, Int32) = (0, 0, 0)
     var sel = SIMD4<Float>(0, 1, 0, 0)  // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
     init(_ c: Camera, n: Int, aspect: Float, scale: Float) {
         let (f, r, u) = c.basis
@@ -46,6 +47,9 @@ struct Weights {
     let offsets: [String: Int]
     let shapes: [String: [Int]]
     let level0: String
+    /// "joint" for train_decoder.Decoder, "perchannel" for PerChannel. Files from before the per-channel model are joint.
+    let arch: String
+    let channelStart: Int
 
     init(device: MTLDevice, prefix: String) throws {
         let meta = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: prefix + ".json"))) as! [String: Any]
@@ -53,6 +57,12 @@ struct Weights {
         offsets = tensors.mapValues { $0["offset"] as! Int }
         shapes = tensors.mapValues { $0["shape"] as! [Int] }
         level0 = meta["level0"] as! String
+        arch = meta["arch"] as? String ?? "joint"
+        channelStart = meta["channel_start"] as? Int ?? 1
+        // The shaders bind 16 feature textures. Starting the channel trunk at level 2 fills exactly 16: two each
+        // for the shared levels 0 and 1, and two per channel for levels 2 and 3.
+        // shortcut: per-channel models with channel start 2 only. Another start needs a different texture layout.
+        precondition(arch == "joint" || channelStart == 2, "the demo runs per-channel models with --channel-start 2 only")
         let data = try Data(contentsOf: URL(fileURLWithPath: prefix + ".bin"))
         floats = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
         // Only the MLP's tensors go to the GPU as a buffer, small enough (35 KB) for the constant address space.
@@ -70,6 +80,13 @@ struct Weights {
     static let mlpNames = ["mlp.0.weight", "mlp.0.bias", "mlp.2.weight", "mlp.2.bias", "mlp.4.weight", "mlp.4.bias"]
     /// Where each MLP tensor starts in buffer.
     let mlpOffsets: (Int32, Int32, Int32, Int32, Int32, Int32)
+
+    /// The side of each of the 16 feature textures, in the order the shaders read them. The joint network has
+    /// 4 textures per level. The per-channel model has 2 per level for the shared density levels 0 and 1, then
+    /// 2 per channel for levels 2 and 3: red, green, blue.
+    func featureSizes(_ n: Int) -> [Int] {
+        arch == "joint" ? (0..<16).map { n >> ($0 / 4) } : [n, n, n / 2, n / 2] + Array(repeating: n / 4, count: 6) + Array(repeating: n / 8, count: 6)
+    }
 }
 
 final class Renderer: NSObject, MTKViewDelegate {
@@ -79,7 +96,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     let floatPipeline: MTLRenderPipelineState  // the same shader into float targets, for the dump modes
     var scene: Scene
     var weights: Weights?
-    /// 16 textures: 4 levels of 16 features, 4 per RGBA texture. Empty until features are loaded or computed.
+    /// 16 RGBA textures of features, laid out as Weights.featureSizes says. Empty until features are loaded or computed.
     var features: [MTLTexture] = []
     var scale: Float = 1
     var encoder: Encoder?
@@ -99,6 +116,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     let meshFloatPipeline: MTLRenderPipelineState  // the shade pass into float targets, for the dump modes
     let depthState: MTLDepthStencilState
     let decodePipeline: MTLComputePipelineState
+    let decodePerChannelPipeline: MTLComputePipelineState
     var irradiance: MTLTexture?  // decodePixels' output, at the size of the last frame
     lazy var packedMLP: (weights: MTLBuffer, biases: MTLBuffer)? = weights.map(packMLP)
     var gbuffer: [MTLTexture] = []  // point, normal and albedo, then depth, at the size of the last frame
@@ -133,6 +151,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         ds.isDepthWriteEnabled = true
         depthState = device.makeDepthStencilState(descriptor: ds)!
         decodePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "decodePixels")!)
+        decodePerChannelPipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "decodePixelsPerChannel")!)
         if let p = scene.meshPrefix { mesh = try RoomMesh(device: device, prefix: p) }
         encodeQueue = device.makeCommandQueue()!
         self.scene = scene
@@ -157,6 +176,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     func upload(wait: Bool = true) {
         let n = scene.n
         if back == nil || back!.albedo.width != n { (back, albedo, emission) = (makeSet(n), nil, nil) }
+        // The back set's feature textures were made before the weights loaded, at the joint network's sizes.
+        if back!.features.map(\.width) != featureSizes(n) { back!.features = makeFeatures(n) }
         let set = back!
         let useEncoder = weights != nil && !featuresFromFile
         if useEncoder && encoder?.n != n { encoder = try! Encoder(device: device, weights: weights!, n: n) }
@@ -252,9 +273,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         return Volume(albedo: grid(), emission: grid(), features: makeFeatures(n))
     }
 
+    func featureSizes(_ n: Int) -> [Int] { weights?.featureSizes(n) ?? (0..<16).map { n >> ($0 / 4) } }
+
     func makeFeatures(_ n: Int) -> [MTLTexture] {
-        (0..<16).map { i in
-            let size = n >> (i / 4)
+        featureSizes(n).map { size in
             let d = MTLTextureDescriptor()
             d.textureType = .type3D
             d.pixelFormat = .rgba16Float
@@ -310,7 +332,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.sel.y = exposure
         let lit = weights != nil && features.count == 16
         u.lit = lit ? 1 : 0
-        if let w = weights { u.mlp = w.mlpOffsets }
+        if let w = weights { u.mlp = w.mlpOffsets; u.perChannel = w.arch == "perchannel" ? 1 : 0 }
         if let mesh {
             encodeMesh(mesh, cb, pass: pass, size: size, u: &u, lit: lit)
             return
@@ -375,7 +397,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if lit {
             // The decoder for every pixel, one SIMD group per 8 x 4 tile.
             let c = cb.makeComputeCommandEncoder()!
-            c.setComputePipelineState(decodePipeline)
+            c.setComputePipelineState(u.perChannel == 1 ? decodePerChannelPipeline : decodePipeline)
             c.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
             c.setBuffer(packedMLP!.weights, offset: 0, index: 1)
             c.setBuffer(packedMLP!.biases, offset: 0, index: 2)
@@ -398,12 +420,14 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     /// The MLP laid out for decodePixels' matrix multiplies: each layer transposed to [in][out] and zero padded to
-    /// multiples of 8 (70 inputs to 72, 3 outputs to 8), as half, and each bias repeated over 8 rows, as float.
+    /// multiples of 8, as half, and each bias repeated over 8 rows, as float. The joint network's 70 inputs pad to 72
+    /// and its 3 outputs to 8. The per-channel model's 38 inputs pad to 40 and its 1 output to 8.
     func packMLP(_ w: Weights) -> (weights: MTLBuffer, biases: MTLBuffer) {
         var weights: [Float16] = [], biases: [Float] = []
-        for (layer, (inPad, outPad)) in [(0, (72, 64)), (2, (64, 64)), (4, (64, 8))] {
+        for layer in [0, 2, 4] {
             let W = w.offsets["mlp.\(layer).weight"]!, B = w.offsets["mlp.\(layer).bias"]!
             let shape = w.shapes["mlp.\(layer).weight"]!  // [out][in]
+            let (inPad, outPad) = ((shape[1] + 7) / 8 * 8, (shape[0] + 7) / 8 * 8)
             var t = [Float](repeating: 0, count: inPad * outPad)
             for o in 0..<shape[0] { for i in 0..<shape[1] { t[i * outPad + o] = w.floats[W + o * shape[1] + i] } }
             var b = [Float](repeating: 0, count: 8 * outPad)

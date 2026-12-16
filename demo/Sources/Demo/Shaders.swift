@@ -9,6 +9,7 @@ struct Uniforms {
     float3 right; float aspect;
     float3 up; float scale;    // scale: the room's largest emission, which the model's output is relative to
     int mode; int lit; int mlp[6];  // mode 0 shades, 1 writes hit points, 2 writes irradiance; lit: features loaded
+    int perChannel; int pad[3];     // 1 for train_decoder.PerChannel, 0 for the joint Decoder
     float4 sel;                     // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
 };
 
@@ -48,8 +49,47 @@ float3 mlp(thread const float* x, constant Uniforms& u, constant float* w) {
     return u.scale * e;
 }
 
+// The per-channel model's feature textures, as Weights.featureSizes orders them: levels 0 and 1 are shared by
+// every channel, two textures each, and levels 2 and 3 have two textures per channel. k picks features 4k to 4k + 3.
+uint channelTexture(uint level, uint c, uint k) {
+    return level < 2 ? 2 * level + k : (level == 2 ? 4 : 10) + 2 * c + k;
+}
+
+// train_decoder.PerChannel.decode, once per color channel with the same weights: 4 levels of 8 features, then the
+// normal and the offset inside the voxel, through 38 -> 40 -> 40 -> 1 and a softplus.
+float3 decodeChannels(float3 p, float3 nrm, constant Uniforms& u, constant float* w,
+                      array<texture3d<float>, 16> feats, sampler s) {
+    float3 e;
+    for (uint c = 0; c < 3; c++) {
+        float x[38], h[40], g[40];
+        for (uint l = 0; l < 4; l++) {
+            for (uint k = 0; k < 2; k++) {
+                float4 f = feats[channelTexture(l, c, k)].sample(s, p / u.n);
+                x[8 * l + 4 * k] = f.x; x[8 * l + 4 * k + 1] = f.y; x[8 * l + 4 * k + 2] = f.z; x[8 * l + 4 * k + 3] = f.w;
+            }
+        }
+        float3 fr = p - floor(p);
+        x[32] = nrm.x; x[33] = nrm.y; x[34] = nrm.z; x[35] = fr.x; x[36] = fr.y; x[37] = fr.z;
+        for (int o = 0; o < 40; o++) {
+            float a = w[u.mlp[1] + o];
+            for (int i = 0; i < 38; i++) a += w[u.mlp[0] + o * 38 + i] * x[i];
+            h[o] = max(a, 0.0);
+        }
+        for (int o = 0; o < 40; o++) {
+            float a = w[u.mlp[3] + o];
+            for (int i = 0; i < 40; i++) a += w[u.mlp[2] + o * 40 + i] * h[i];
+            g[o] = max(a, 0.0);
+        }
+        float a = w[u.mlp[5]];
+        for (int i = 0; i < 40; i++) a += w[u.mlp[4] + i] * g[i];
+        e[c] = a > 20 ? a : log(1 + exp(a));  // softplus, as torch's threshold of 20
+    }
+    return u.scale * e;
+}
+
 float3 decode(float3 p, float3 nrm, constant Uniforms& u, constant float* w,
               array<texture3d<float>, 16> feats, sampler s) {
+    if (u.perChannel) return decodeChannels(p, nrm, u, w, feats, s);
     float x[70];
     features(x, p, u, feats, s);
     x[64] = nrm.x; x[65] = nrm.y; x[66] = nrm.z;
@@ -254,6 +294,71 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
                 E += u.scale * select(log(1 + exp(a)), a, a > 20) * k;
             }
             r++;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (inside) irradiance.write(float4(E, 1), px);
+}
+
+// decodePixels for the per-channel model. Each pixel's rows are its axis normals times the three color channels,
+// so a pixel needs three times the rows, each through a smaller MLP: 38 inputs padded to 40, 40 hidden, 1 output
+// padded to 8. A row reads the shared features of levels 0 and 1 and its own channel's features of levels 2 and 3.
+constant uint V1 = 0, V2 = V1 + 40 * 40, V3 = V2 + 40 * 40;
+constant uint C1 = 0, C2 = C1 + 8 * 40, C3 = C2 + 8 * 40;
+
+kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device const half* W [[buffer(1)]],
+                                   device const float* B [[buffer(2)]],
+                                   texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
+                                   array<texture3d<float>, 16> feats [[texture(2)]], texture2d<float, access::write> irradiance [[texture(18)]],
+                                   uint2 tileId [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+    threadgroup half X[8 * 40], H[8 * 40];  // layer 2 writes back into X
+    threadgroup float T[64];
+    uint2 px = tileId * uint2(8, 4) + uint2(lane % 8, lane / 8);
+    bool inside = px.x < irradiance.get_width() && px.y < irradiance.get_height();
+    float4 P = inside ? gpos.read(px) : 0, N = inside ? gnrm.read(px) : 0;
+    bool diffuse = inside && P.w == 1;
+    float3 p = P.xyz + 0.5 * N.xyz;  // half a voxel toward the air, as in decodePixels
+    uint count = 0;
+    for (int i = 0; i < 3 && diffuse; i++) count += N[i] * N[i] >= 1e-3 ? 3 : 0;
+    uint first = simd_prefix_exclusive_sum(count), total = simd_sum(count);
+    float3 E = 0;
+    for (uint base = 0; base < total; base += 8) {
+        for (uint i = lane; i < 8 * 40; i += 32) X[i] = 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Each pixel writes its rows that fall in this block, in PerChannel.decode's order: the 4 levels' features,
+        // the axis normal, then the offset inside the voxel.
+        uint r = first;
+        for (int i = 0; i < 3 && diffuse; i++) {
+            if (N[i] * N[i] < 1e-3) continue;
+            for (uint c = 0; c < 3; c++, r++) {
+                if (r < base || r >= base + 8) continue;
+                threadgroup half* x = X + (r - base) * 40;
+                for (uint l = 0; l < 4; l++) {
+                    for (uint k = 0; k < 2; k++) {
+                        half4 v = half4(feats[channelTexture(l, c, k)].sample(s, p / u.n));
+                        x[8 * l + 4 * k] = v.x; x[8 * l + 4 * k + 1] = v.y; x[8 * l + 4 * k + 2] = v.z; x[8 * l + 4 * k + 3] = v.w;
+                    }
+                }
+                x[32 + i] = sign(N[i]);
+                float3 fr = p - floor(p);
+                x[35] = fr.x; x[36] = fr.y; x[37] = fr.z;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        hidden(X, 40, W + V1, B + C1, 40, H, T, lane);
+        hidden(H, 40, W + V2, B + C2, 40, X, T, lane);
+        tile(X, 40, W + V3, B + C3, 8, 0, T);
+        // softplus, as torch's threshold of 20, back to the room's scale, weighted for the blend
+        r = first;
+        for (int i = 0; i < 3 && diffuse; i++) {
+            float k = N[i] * N[i];
+            if (k < 1e-3) continue;
+            for (uint c = 0; c < 3; c++, r++) {
+                if (r < base || r >= base + 8) continue;
+                float a = T[(r - base) * 8];
+                E[c] += u.scale * (a > 20 ? a : log(1 + exp(a))) * k;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

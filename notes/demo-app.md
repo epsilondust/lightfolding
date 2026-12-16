@@ -245,3 +245,71 @@ Batching rows to reuse weights needed more memory, and it ran slower.
 - **The model.** The lighting is gray and too dark, because `model_wide.pt` outputs gray irradiance in every room. It scores rel L1 0.70 on this room.
 - **Picking.** It uses each piece's voxel bounding box.
 - **Movement.** Pieces only slide on the floor plan, and they can overlap.
+
+## The per-channel model in the app (Dec 16)
+
+The app now runs `model_perchannel.pt`, from `train_decoder.py --arch perchannel --channel-start 2`, as well as the joint `model_wide.pt`.
+
+```
+uv run python demo/export.py weights out/decoder/model_perchannel.pt out/demo/weights_perchannel
+demo/.build/release/Demo --room out/demo/living_room --weights out/demo/weights_perchannel
+```
+
+### How the app tells the models apart
+
+`export.py weights` now writes `arch` into `weights.json`, either `joint` or `perchannel`. For the per-channel model it also writes `channel_start`. A file without `arch` is read as joint, so the shipped `demo/weights` still loads.
+
+### Encoder
+
+The per-channel graph follows `PerChannel.encode`.
+
+- **Density trunk.** It runs once, at full resolution, on the sigma channel. Its heads give levels 0 and 1, which every color channel shares.
+- **Channel trunk.** It runs on the three color channels as a batch of three, from level 2. Its input is each channel's emission and albedo, averaged over 4 × 4 × 4 voxels. The density features guide it at each level.
+- **No per-channel density.** PyTorch runs the density trunk once per channel when sigma is tinted. The app's sigma can't be tinted: the stamp writes it from the albedo's solid flag, the same in every channel. So the app always runs the density trunk once.
+
+### Feature textures
+
+The shaders still bind 16 RGBA feature textures. With the channel trunk starting at level 2, the per-channel model fills exactly 16.
+
+| textures | holds |
+|---|---|
+| 0–1 | level 0, shared |
+| 2–3 | level 1, shared |
+| 4–9 | level 2, two per channel: red, green, blue |
+| 10–15 | level 3, two per channel |
+
+A per-channel model with another channel start would need a different layout. The app refuses one with a clear message.
+
+### Decoder
+
+- **Meshes.** A second kernel, `decodePixelsPerChannel`, follows `decodePixels`. Each axis normal of a pixel now gives three rows, one per color channel. Each row goes through the smaller MLP: 38 inputs padded to 40, 40 hidden, and 1 output padded to 8.
+- **The starter room.** Its fragment shader runs the same MLP once per channel, in fp32.
+- **Packing.** `packMLP` now pads each layer to the next multiple of 8 from the weight shapes, so it serves both models.
+
+### Checks
+
+The app's irradiance against PyTorch's fp32 decoder:
+
+| | pixels | rel L1 | brightness |
+|---|---|---|---|
+| living room, per-channel | 510,495 | 0.0011 | 0.9997 |
+| starter room 32³, per-channel | 221,144 | 0.0006 | 0.9995 |
+| starter room 64³, per-channel | 232,819 | 0.0006 | 0.9995 |
+| living room, wide | 510,495 | 0.0014 | 1.0007 |
+
+The joint path is unchanged. Its living room irradiance is byte for byte the same as before this change.
+
+### Timings at 64³, on the living room
+
+Another training run shared the GPU during these, so both models' times run a little high. The 1080p frame was 6.7 ms for wide before.
+
+| | wide | per-channel |
+|---|---|---|
+| scene change | 19–21 ms | 14 ms |
+| 1080p frame | 6.8–7.9 ms | 8.4–9.7 ms |
+| 1080p frame during a scene change | 18–20 ms | 20 ms |
+
+- **The frame costs about 1.2 times as much.** Each pixel runs three rows where wide runs one. Each row's MLP is about a third of the size, but it reads 8 feature textures where wide reads 16.
+- **The scene change is faster.** The channel trunk works only at levels 2 and 3.
+
+The picture is `out/demo/living_room_perchannel.png`. The per-channel model renders this room too bright, with rel L1 1.81 and brightness 2.3 against the reference, so it looks worse than wide.

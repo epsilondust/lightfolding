@@ -1,10 +1,11 @@
 """Bridge between the PyTorch decoder and the Swift demo. Run from the repo root.
 
     uv run python demo/export.py weights out/decoder/model_wide.pt out/demo/weights
-        writes weights.bin (every tensor as float32, back to back) and weights.json (names, offsets, shapes)
+        writes weights.bin (every tensor as float32, back to back) and weights.json (names, offsets, shapes, and
+        the architecture: joint, or perchannel with its channel start)
     uv run python demo/export.py features out/decoder/model_wide.pt out/demo/scene.bin out/demo/features
         reads a room the app dumped with --dump-scene, runs the conv net, and writes its feature volumes
-    uv run python demo/export.py check out/decoder/model_wide.pt out/demo/scene.bin out/demo/hits.bin out/demo/E.bin [normals.bin]
+    uv run python demo/export.py check out/decoder/model_wide.pt (or model_perchannel.pt) out/demo/scene.bin out/demo/hits.bin out/demo/E.bin [normals.bin]
         decodes the app's hit points in PyTorch and compares with the app's own irradiance. With the app's mesh
         normals (--dump-normals), it blends the decoder over the axis normals, as the app's decodeBlend does.
 
@@ -42,15 +43,21 @@ def main():
             out.append(v.ravel())
             off += v.size
         np.concatenate(out).tofile(sys.argv[3] + ".bin")
-        meta = {"level0": model.level0, "feat": D.FEAT, "levels": D.LEVELS, "tensors": layout}
+        # The app reads arch to pick its encoder graph and decoder kernel. Old files without it are joint.
+        arch = "perchannel" if isinstance(model, D.PerChannel) else "joint"
+        meta = {"arch": arch, "level0": model.level0, "feat": getattr(model, "fc", D.FEAT), "levels": D.LEVELS, "tensors": layout}
+        if arch == "perchannel":
+            meta["channel_start"] = model.first
         json.dump(meta, open(sys.argv[3] + ".json", "w"), indent=1)
-        print(f"wrote {sys.argv[3]}.bin ({off} floats) and .json, level0 {model.level0}")
+        print(f"wrote {sys.argv[3]}.bin ({off} floats) and .json, {arch}, level0 {model.level0}")
         return
     scene = load_scene(sys.argv[3])
     scale = scene["emission"].max().item()
     with torch.no_grad():
         feats = model.encode(scene, scale)
     if cmd == "features":
+        # The app's loadFeatures reads the joint network's 16 features per level only.
+        assert isinstance(model, D.Decoder), "features is for the joint network"
         # Each level as [z, y, x, feature] float32, so x runs fastest, as the app's textures expect.
         np.concatenate([f[0].permute(3, 2, 1, 0).cpu().numpy().ravel() for f in feats]).tofile(sys.argv[4] + ".bin")
         json.dump({"scale": scale, "sizes": [f.shape[-1] for f in feats]}, open(sys.argv[4] + ".json", "w"))
