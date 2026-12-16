@@ -221,3 +221,130 @@ The rug is a 1 cm box. Voxelizing made it a whole voxel layer, 12.5 cm thick at 
 `demo/living_room.py` now leaves objects in its `THIN` list out of both the 64³ grid and the fine grid. The app still draws the rug's mesh. The floor under it lights with the wood's albedo.
 
 The coffee table's box now reaches the floor: it was 3 voxels tall from y = 3, and it's 5 tall from y = 1. The check against `living_room_64.npz` skips the rug's 795 voxels, since the npz, which training's evaluation uses, still has the rug.
+
+## The first far-field run: results (Dec 16)
+
+The run used this command, at commit 3111dee:
+
+```
+uv run python train_decoder.py train --arch perchannel --channel-start 2 --level0 one --chairs 0.5 --symmetries 4 --points 32768 --steps 40000 --target far --tag _far
+```
+
+It is the same recipe as `model_perchannel2`, plus `--target far`, with the direct-light teacher. The checkpoint is `out/decoder/model_far.pt`, and the log is `out/decoder/log_far.txt`.
+
+### Summary
+
+- **The far model is the most accurate model so far on the training-like rooms.** Held-out error is 0.165, against perchannel2's 0.194 and wide's 0.245. The held-out chairs went from 0.270 to 0.202. The hero room went from 0.304 to 0.212, which now beats wide's 0.262.
+- **Cornell got much worse.** It scores 0.629 with brightness 1.30, against perchannel2's 0.374. That pulls the never-trained tier to 0.351, a little behind perchannel2's 0.328.
+- **The living room improved, but it is still too bright.** The voxel-face score is 0.613 with brightness 1.45, against perchannel2's 0.953 and 1.62. The picture score is 0.493 with brightness 1.31.
+- **Color stays exact.** The red-blue swap probe gives 0.0000 on every tier, with the composed light.
+
+### Training
+
+- 40,000 steps in 6,538 s, at 163 ms per step. About 29% of the time went to making targets.
+- **The GPU was idle for the whole run.** The monitor saw no FromThinAir job, no demo process and no coder GPU check. The step time stayed between 135 and 184 ms.
+- The checks during training show the composed light E against the full teacher. They were noisy until about step 20,000, as in perchannel2's run. The never-trained tier jumped once, to 0.435 at step 30,000.
+
+| Step | Held-out seeds rel L1 / bright. | Held-out combination | Never trained |
+|---|---|---|---|
+| 10,000 | 0.364 / 1.11 | 0.385 / 1.17 | 0.398 / 0.97 |
+| 15,000 | 0.262 / 1.09 | 0.302 / 1.03 | 0.369 / 0.91 |
+| 20,000 | 0.223 / 1.04 | 0.232 / 0.93 | 0.328 / 0.97 |
+| 25,000 | 0.197 / 1.05 | 0.197 / 0.99 | 0.293 / 1.05 |
+| 30,000 | 0.197 / 1.12 | 0.226 / 1.07 | 0.435 / 1.19 |
+| 35,000 | 0.160 / 1.00 | 0.193 / 0.98 | 0.330 / 1.08 |
+| 40,000 | 0.160 / 1.03 | 0.194 / 0.99 | 0.351 / 1.09 |
+
+At every step from 10,000 on, the far model is ahead of perchannel2 at the same step on the held-out tiers. At step 15,000 it is at 0.262, against perchannel2's 0.306.
+
+### The eval crash and its fix
+
+The run's own evaluation crashed after the first tier line. The cause was `color_line`, which compared the raw two-field output, 6 numbers per point, with the composed light, 3 numbers per point. The checkpoint was already saved by then.
+
+The fix is in `color_line`. For a far model, it now composes the swapped output the same way `predict` does, with the same traced rays. The traced parts are linear in each channel's emission. So the swapped scene's parts are the original parts with red and blue swapped, and no new trace is needed.
+
+The training process had already loaded the old code, so it still crashed. The evaluation below was run afterward, with the fix.
+
+### Commands that assume a full-target model
+
+The coder's note lists `compare`, `contact` and `color_line`. After the fix above:
+
+- **`color_line`** now handles far models.
+- **`compare`** still calls `model.decode` directly, so it would score a far model's raw fields as if they were irradiance. It needs `predict`, as `irradiance_error` uses. It was not used here.
+- **`contact`** renders only the cascade and loads no model. It does not depend on the target at all.
+
+### Three models on the same rooms
+
+Each model was scored on the same rooms, at 16,384 face points per room, against 256-ray targets from the direct-light teacher. The far model is scored by its composed light, E = emit + direct + V F + (1 − V) B, against the full teacher. So its numbers compare directly with the other two. The tiers, chroma and swap columns are as defined in `notes/step4-per-pixel-decoder.md`. The raw output is in `out/decoder/eval_far_vs_others.txt`.
+
+| Rooms | Model | Rel L1 | Brightness | Chroma (target) | Swap: against true swap | Swap: scale |
+|---|---|---|---|---|---|---|
+| Held-out seeds (32) | far | **0.165** | 0.993 | 0.378 (0.443) | 0.0000 | 0.189 |
+| | perchannel2 | 0.194 | 1.024 | 0.380 | 0.0000 | 0.192 |
+| | wide | 0.245 | 0.998 | 0.012 | 0.0095 | 0.0066 |
+| Held-out combination (16) | far | **0.145** | 0.996 | 0.273 (0.310) | 0.0000 | 0.148 |
+| | perchannel2 | 0.193 | 1.022 | 0.278 | 0.0000 | 0.147 |
+| | wide | 0.210 | 0.996 | 0.010 | 0.0071 | 0.0052 |
+| Held-out chairs (8) | far | **0.202** | 1.053 | 0.304 (0.394) | 0.0000 | 0.148 |
+| | perchannel2 | 0.270 | 1.054 | 0.308 | 0.0000 | 0.150 |
+| | wide | 0.305 | 1.056 | 0.013 | 0.0153 | 0.0063 |
+| Never trained (2) | far | 0.351 | 1.085 | 0.273 (0.381) | 0.0000 | 0.227 |
+| | perchannel2 | 0.328 | 0.986 | 0.259 | 0.0000 | 0.189 |
+| | wide | **0.322** | 0.830 | 0.018 | 0.0219 | 0.0086 |
+| Cornell | far | 0.629 | 1.296 | 0.306 (0.463) | 0.0000 | 0.216 |
+| | perchannel2 | **0.374** | 0.958 | 0.307 | 0.0000 | 0.247 |
+| | wide | 0.440 | 0.718 | 0.015 | 0.0353 | 0.0079 |
+| Hero room | far | **0.212** | 0.983 | 0.239 (0.300) | 0.0000 | 0.236 |
+| | perchannel2 | 0.304 | 0.995 | 0.212 | 0.0000 | 0.164 |
+| | wide | 0.262 | 0.886 | 0.021 | 0.0166 | 0.0089 |
+| Living room | far | 0.613 | 1.445 | 0.336 (0.362) | 0.0000 | 0.262 |
+| | perchannel2 | 0.953 | 1.619 | 0.374 | 0.0000 | 0.228 |
+| | wide | **0.529** | 0.874 | 0.020 | 0.0194 | 0.0127 |
+
+Two caveats apply to the far model's numbers:
+
+- **The traced parts use 256 rays here.** `predict` traces V, emit and direct with K_EVAL = 256 rays. The app uses 16. With 16, the traced parts are noisier, and the scores would be somewhat worse. The check above estimated that cost at about 0.08 for a perfect model.
+- **The standalone eval uses other tiers.** `train_decoder.py eval --tag _far` does not read `--chairs` from the checkpoint. So its held-out tier has 30 rooms with no chairs, and it scores 0.138 there. Its output is in `out/decoder/eval_far.txt`. The table above uses the chairs mix, as perchannel2's did.
+
+### Where the error sits
+
+From the standalone eval, on the 30 held-out rooms without chairs, the error is now nearly flat across how enclosed a point is. The most enclosed points, with a near-field hit fraction over 0.5, score 0.154, against 0.145 for open points. For perchannel2 on its own tiers, those were 0.275 against 0.214. That is the effect the split was built for: the traced V now carries the contact shadows.
+
+The points with the steepest change over half a voxel score 0.238, against 0.434 for perchannel2.
+
+### Pictures
+
+Each picture's tiles are cascade | decoder | 4× the decoder's absolute error.
+
+| Picture | Decoder picture rel L1 | Decoder brightness |
+|---|---|---|
+| `out/decoder/living_room_far.png` | 0.493 | 1.309 |
+| `out/decoder/living_room_perchannel2.png` (for comparison) | 0.725 | 1.049 |
+| `out/decoder/cornell_far.png` | 0.731 | 1.375 |
+| `out/decoder/room64_far.png` | 0.408 | 1.301 |
+| `out/decoder/s224_far.png` | 0.188 | 0.951 |
+| `out/decoder/s225_far.png` | 0.128 | 1.058 |
+| `out/decoder/s1000003_far.png` | 0.267 | 1.109 |
+
+The s224 and s225 pictures come from the standalone eval's tiers, which have no chairs. So they are different rooms from `s224_perchannel2.png` and `s225_perchannel2.png`, and should not be compared with them.
+
+What the pictures show:
+
+- **The living room's shading is close in shape.** The shadows under the coffee table and along the sofa base now follow the cascade. The rug and the floor in front of the table are too bright, and so is the lamp's shade. The sofa cushions come out a little too blue.
+- **Cornell's walls are too bright and too saturated.** The red and green walls glow, and the error is largest along the red wall and the ceiling. The floor and the far wall are close. This suggests F or B overshoots near strongly colored walls. That is a guess and has not been checked.
+- **The horizontal banding is not visible.** It is gone from the large flat faces in s1000003 and the hero room.
+
+### Timing and size
+
+| Scene | Conv net, once per change | Decoder at 256² (fp32 / fp16) | Decoder at 1080p (fp32 / fp16) |
+|---|---|---|---|
+| 32³ room | 4.1 ms | 4.56 / 4.50 ms | 142.6 / 136.7 ms |
+| 64³ hero room | 10.6 ms | 4.62 / 4.50 ms | 146.6 / 143.6 ms |
+
+These time only the PyTorch decoder, not the trace. The MLP does 18,480 FLOPs per pixel, plus 1,536 for the trilinear reads. The encoder has 68,600 parameters, and the decoder MLP has 3,162, which is 6.3 KB in fp16. The app's own frame times are in the cost table above.
+
+### What this suggests
+
+The split works as designed on the rooms the model was trained near. It is the best model on every held-out tier and on the hero room, and its error no longer grows in enclosed places.
+
+The open faults are Cornell, which got much worse, and the living room, which is still 30–45% too bright. Both are rooms unlike the training mix. The next step is to look at F and B themselves on those two rooms, to see which field overshoots. None of these numbers were measured at the app's 16 rays.
