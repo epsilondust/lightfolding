@@ -52,21 +52,23 @@ Two tricks make the training data cheap.
 
 ## Results
 
-Training is still early. After a one-hour training run, the model lights rooms it has never seen, but its color and brightness are not there yet.
+Training is still early. After a 40,000-step training run of about two hours, the model lights rooms it has never seen, and it follows their colors. Its brightness is not there yet.
 
-![Left: the exact cascade on the living room. Right: the learned model on the same room, darker and grayer](docs/cascade_vs_model.png)
+![Left: the exact cascade on the living room. Right: the learned model on the same room, with the same warm light but darker](docs/cascade_vs_model.png)
 
-| Test set | Relative L1 error |
-| --- | --- |
-| New rooms from the training family | 0.23 |
-| A combination of features held out from training | 0.21 |
-| A 64³ starter room | 0.26 |
-| A Cornell box | 0.44 |
-| The living room above, shaded on its meshes | 0.81 |
+| Test set | Per-channel model | Earlier joint model |
+| --- | --- | --- |
+| New rooms from the training family | 0.19 | 0.25 |
+| A combination of features held out from training | 0.19 | 0.21 |
+| A 64³ starter room | 0.30 | 0.26 |
+| A Cornell box | 0.37 | 0.44 |
+| The living room above, shaded on its meshes | 0.79 | 0.81 |
 
-The comparison above shows the open problem. The living room is far from the procedural training rooms, and the model's light comes out dark and gray. The exact cascade shows colored light bouncing off colored walls, and the model does not reproduce it yet.
+The numbers are relative L1 error against the exact cascade, where lower is better.
 
-The cause is in the encoder. It mixes the red, green and blue channels together from its first layer, and it never learned to keep them apart. The planned fix uses the physics directly. Light travels through each color channel independently, so the same network can run once per channel with shared weights. The model then follows the input colors by design.
+The earlier joint model came out gray. Its encoder mixed the red, green and blue channels together from its first layer, and it never learned to keep them apart. The per-channel model fixes that with the physics directly. Light travels through each color channel independently, so the same network runs once per channel with shared weights. The model now follows the input colors by design, and it beats the joint model on most test sets.
+
+The comparison above shows what is still open. The living room is far from the procedural training rooms. The model now picks up the warm color of the lamp and the soft shadow under the table, but its light there is less than half as bright as the cascade's.
 
 ## Try it
 
@@ -74,7 +76,7 @@ You need a Mac with Apple Silicon running macOS 14 or newer. The demo needs Swif
 
 ### Run the demo
 
-The trained weights come with the repo, in `demo/weights.bin` and `demo/weights.json`. You only need Swift and Xcode to run the demo, with no Python and no training.
+Trained weights for the earlier joint model come with the repo, in `demo/weights.bin` and `demo/weights.json`. You only need Swift and Xcode to run the demo, with no Python and no training.
 
 Build it.
 
@@ -98,16 +100,22 @@ Set up the Python environment.
 uv sync
 ```
 
-Train the model. This runs for an hour, then evaluates on held-out rooms. The checkpoint goes to `out/decoder/model_wide.pt`.
+Train the model. This runs for 40,000 steps, about two hours on an M2 Max, then evaluates on held-out rooms. The checkpoint goes to `out/decoder/model_perchannel2.pt`.
 
 ```bash
-uv run python train_decoder.py train --minutes 60 --level0 one --symmetries 4 --tag _wide
+uv run python train_decoder.py train --arch perchannel --channel-start 2 --level0 one --chairs 0.5 --symmetries 4 --points 32768 --steps 40000 --tag _perchannel2
 ```
 
-Export the new weights over the ones in `demo/`.
+Export the new weights for the demo.
 
 ```bash
-uv run python demo/export.py weights out/decoder/model_wide.pt demo/weights
+uv run python demo/export.py weights out/decoder/model_perchannel2.pt out/demo/weights_perchannel
+```
+
+Run the demo with them. The app reads the model type from the weights file.
+
+```bash
+demo/.build/release/Demo --weights out/demo/weights_perchannel --n 64
 ```
 
 Run `uv run python train_decoder.py --help` to see every training mode. The Blender scripts (`gbuffer.py`, `occupancy.py` and the ones in `explainer/scenes/`) run inside Blender, not in the Python environment.
