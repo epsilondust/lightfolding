@@ -701,8 +701,8 @@ fragment float4 shadeMesh(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)
     if (u.mode == 2) return float4(E, 1);
     if (P.w == 0) return float4(0.02, 0.02, 0.025, 1);
     if (P.w == 2) return float4(pow(a / max(max(a.r, a.g), max(a.b, 1e-6)), 1 / 2.2), 1);  // lights at full brightness
-    // The selected piece gets a red tint, so it's clear what a drag will move.
-    float3 tint = u.sel.x > 0 && N.w == u.sel.x ? float3(1.5, 0.45, 0.4) : 1;
+    // No selection tint on the meshes: a moved piece shows its own colors. The voxel view keeps its tint.
+    float3 tint = 1;
     if (u.lit) return float4(tonemap(tint * a * E / M_PI_F * u.sel.y / (u.scale * 0.15)), 1);
     float3 c = a * (0.45 + 0.55 * max(dot(N.xyz, normalize(float3(0.4, 0.8, -0.3))), 0.0));  // flat, before any weights
     return float4(pow(clamp(tint * c, 0.0, 1.0), 1 / 2.2), 1);
