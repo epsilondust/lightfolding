@@ -14,7 +14,8 @@ Families, one per rung of the ladder in notes/step4-general-model-plan.md:
     rung3  the fixed pillars with their fixed lights, plus a random set of blockers
     rung4  everything random
     wide   everything the decoder has to read, varied: see wide()
-    chairs a wide room with 2 to 6 chairs from FromThinAir standing on its floor: see procgen_chairs.py
+    chairs a wide room with 2 to 6 chairs from FromThinAir standing on its floor (see procgen_chairs.py),
+           lit by the living room's kinds of light as well: windows, pendants and lamps
 """
 
 import numpy as np
@@ -139,9 +140,13 @@ def box_in(rng, n, lo, hi, z_min):
 # Light kinds in the wide family, and how much brighter than light() each one is. A small light needs more
 # strength to matter next to a pillar, as the Cornell box's ceiling patch does.
 KINDS = {"pillar": 1.0, "box": 1.5, "wall panel": 3.0, "ceiling panel": 3.0, "hot spot": 8.0}
+# The living room's kinds of light, used by the chairs family on top of KINDS. Their strengths keep the living
+# room's ratio of bulb to daylight, 8 to 4. A window's panel glows from warm sun to cool sky.
+ROOM_KINDS = {"window": 4.0, "pendant": 8.0, "lamp": 8.0}
+SUN, SKY = np.array([1.0, 0.85, 0.6]), np.array([0.65, 0.8, 1.0])
 
 
-def wide(rng, n):
+def wide(rng, n, room_lights=False):
     """A room that varies everything the decoder must read from the scene: lights, geometry and albedo.
 
     Lights: 1 to 6, each a pillar, a box on the floor, a thin panel set into a wall or the ceiling, or a
@@ -150,6 +155,11 @@ def wide(rng, n):
     back walls, and a quarter of the rooms open at the front, as the Cornell box is.
     Materials: each wall, the floor and the ceiling get their own albedo, and a fifth of them, and a third
     of the objects, are strongly colored. Glass stays out for now.
+    room_lights adds the living room's kinds of light, from ROOM_KINDS, and gives 30% of rooms only a window and a lamp:
+      - A window is an opening through a thickened wall, with a glowing panel at the shell behind it, so the room
+        sees the panel only through the opening, as the living room sees its daylight.
+      - A pendant is a small glowing cube on a cord from the ceiling. A lamp is one on a post standing on the floor.
+    Left off, the rooms and the random draws are exactly as before.
     Returns the scene grids and params."""
     s = n / 32
     S = lambda v: max(1, round(v * s))
@@ -215,16 +225,56 @@ def wide(rng, n):
             put(b, a)
 
     # Lights, painted last. Each gets its own color, so the emission grid tells them apart.
-    count = int(rng.integers(1, 7))
-    kinds = [str(k) for k in rng.choice(list(KINDS), count)]
+    if not room_lights:
+        count = int(rng.integers(1, 7))
+        kinds = [str(k) for k in rng.choice(list(KINDS), count)]
+    elif rng.random() < 0.3:
+        kinds = ["window", str(rng.choice(["pendant", "lamp"]))]
+    else:
+        kinds = [str(k) for k in rng.choice(list(KINDS | ROOM_KINDS), int(rng.integers(1, 7)))]
+    # Windows go first. Their thick wall then never covers a light painted before it.
+    kinds.sort(key=lambda k: k != "window")
+    count = len(kinds)
     dominant = int(rng.integers(count)) if rng.random() < 0.33 else None
     p["lights"] = []
+    thick = {}  # each window's wall and its thickness, so a later wall panel is set into the wall's inner face
     c = np.arange(n) + 0.5
     X, Z = np.meshgrid(c, c, indexing="ij")
     for i, kind in enumerate(kinds):
-        glow = np.array(light(rng)) * KINDS[kind] * (rng.uniform(3, 6) if i == dominant else 1)
+        glow = np.array(light(rng)) * (KINDS | ROOM_KINDS)[kind] * (rng.uniform(3, 6) if i == dominant else 1)
         m = np.zeros((n, n, n), bool)
-        if kind == "pillar":
+        if kind == "window":
+            wall, d = int(rng.integers(3)), S(2)  # 0 and 1 are the x walls, 2 the back wall. d is the wall's thickness.
+            w, h = int(rng.integers(S(4), S(12) + 1)), int(rng.integers(S(4), S(10) + 1))
+            u = int(rng.integers(max(zc, 1 + d) if wall < 2 else 1 + d, n - 1 - d - w))
+            v = int(rng.integers(S(2), n - 1 - S(2) - h))
+            t = rng.random()
+            glow = ((1 - t) * SUN + t * SKY) * glow.max()
+            a = p["shell_albedo"][wall if wall < 2 else 4]
+            if wall < 2:
+                x = slice(1, 1 + d) if wall == 0 else slice(n - 1 - d, n - 1)
+                sigma[x, 1:n - 1, :], alb[x, 1:n - 1, :], emission[x, 1:n - 1, :] = solid, a, 0
+                hole = (x, slice(v, v + h), slice(u, u + w))
+                m[wall * (n - 1), v:v + h, u:u + w] = True
+            else:
+                z = slice(n - 1 - d, n - 1)
+                sigma[:, 1:n - 1, z], alb[:, 1:n - 1, z], emission[:, 1:n - 1, z] = solid, a, 0
+                hole = (slice(u, u + w), slice(v, v + h), z)
+                m[u:u + w, v:v + h, n - 1] = True
+            sigma[hole], alb[hole] = 0, 0
+            thick[wall] = d
+            where = ["window", wall, u, v, w, h, d]
+        elif kind in ("pendant", "lamp"):
+            k = S(2)
+            x0, z0 = int(rng.integers(2, n - 2 - k)), int(rng.integers(zc, n - 2 - k))
+            # A pendant hangs in the top half of the room. A lamp's post is a table's height up to a floor lamp's.
+            y0 = int(rng.integers(n // 2, n - 1 - k - S(2))) if kind == "pendant" else int(rng.integers(S(4), n // 2))
+            post = slice(y0 + k, n - 1) if kind == "pendant" else slice(1, y0)
+            cx, cz = x0 + k // 2, z0 + k // 2
+            sigma[cx, post, cz], alb[cx, post, cz] = solid, 0.2
+            m[x0:x0 + k, y0:y0 + k, z0:z0 + k] = True
+            where = [kind, x0, y0, z0, k]
+        elif kind == "pillar":
             (cx, cz, r), = pillars(rng, n, 1) or [[n / 2, n / 2, 1.5 * s]]
             xs, zs = np.nonzero((X - cx) ** 2 + (Z - cz) ** 2 <= r * r)
             m[xs, 1:n - 1, zs] = True
@@ -250,9 +300,11 @@ def wide(rng, n):
                 wall = int(rng.integers(3))
                 y0 = int(rng.integers(S(2), n - 1 - h))
                 if wall < 2:
-                    m[wall * (n - 1), y0:y0 + h, max(u, zc):min(max(u, zc) + w, n - 1)] = True
+                    d = thick.get(wall, 0)
+                    x = d if wall == 0 else n - 1 - d
+                    m[x, y0:y0 + h, max(u, zc):min(max(u, zc) + w, n - 1)] = True
                 else:
-                    m[u:u + w, y0:y0 + h, n - 1] = True
+                    m[u:u + w, y0:y0 + h, n - 1 - thick.get(2, 0)] = True
                 where = ["wall", wall, u, y0, w, h]
         sigma[m], emission[m], alb[m] = solid, glow, 0.7
         p["lights"].append({"kind": kind, "at": where, "glow": glow.round(3).tolist()})
@@ -269,7 +321,7 @@ def generate(family, seed, n=32, device="cpu"):
     assert family in FAMILIES, family
     rng = np.random.default_rng([FAMILIES.index(family), seed])
     if family in ("wide", "chairs"):
-        sigma, emission, albedo_, params = wide(rng, n)
+        sigma, emission, albedo_, params = wide(rng, n, room_lights=family == "chairs")
         if family == "chairs":
             import procgen_chairs  # only here, since a chair not cached yet needs FromThinAir and torch
 
