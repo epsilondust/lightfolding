@@ -520,7 +520,13 @@ def color_line(model, rows):
     swapped = []
     for room, o, n, _, _ in rows:
         scene = dict(room.scene, **{k: room.scene[k][..., rb].contiguous() for k in ("emission", "albedo", "sigma")})
-        swapped.append(model.decode(model.encode(scene, room.scale), o, n, room.scale))
+        s = model.decode(model.encode(scene, room.scale), o, n, room.scale)
+        if model.target == "far":
+            # Compose as predict does, with the same rays. The traced parts are linear in each channel's
+            # emission, so the swapped scene's parts are the original parts with red and blue swapped.
+            q = room.near.irradiance(o, n, K_EVAL, 1e-3, 2, parts=True)[2]
+            s = compose(s, dict(q, emit=q["emit"][:, rb], direct=q["direct"][:, rb]))
+        swapped.append(s)
     s = torch.cat(swapped)
     return (f"chroma {chroma(p):.3f} against the target's {chroma(y):.3f}; red-blue swap: against the swapped output "
             f"{rel_l1(s, p[:, rb]):.4f}, against the unchanged output {rel_l1(s, p):.4f}, output against its own swap {rel_l1(p[:, rb], p):.4f}")
