@@ -49,7 +49,6 @@ from cascades import INTERVAL0
 from reference import (DEV, NORMALS, cosine_rays, first_hit, shade, shift,
                        split_lights, teacher_grid, teacher_near, tonemap, weights, camera_hits)
 from scene import SOLID, cornell_box, load_npz
-from train_rung3 import Pyramid, two_pass
 
 FAMILY, HELD, N = "rung3", 224, 32
 FEAT = 16  # features per level
@@ -512,30 +511,20 @@ def breakdown(rows):
     return lines
 
 
-def load_lobes():
-    ck = torch.load("out/rung3/model_lobes.pt")
-    m = Pyramid(ck["lobes"]).to(DEV)
-    m.load_state_dict(ck["state"])
-    return m.eval()
-
-
 @torch.no_grad()
-def picture(model, lobes, scene, room, path, solid, cos):
-    """cascade | decoder | rung 3 lobe model | 4x the decoder's absolute error, with picture rel L1 and brightness."""
+def picture(model, scene, room, path):
+    """cascade | decoder | 4x the decoder's absolute error, with picture rel L1 and brightness."""
     cas, d = render(scene, room.L0, room.b, room.near)
     # The decoder needs no near-field rays and no denoiser: it gives each hit point's irradiance directly.
     hit, hit_idx, _, normal, L_cam, T_cam, pos = camera_hits(dict(scene, emission=scene["emission"] + room.b))
     E = torch.zeros(len(hit), 3, device=DEV)
     E[hit] = model.decode(model.encode(scene, room.scale), pos[hit], NORMALS.to(DEV)[normal[hit]], room.scale)
     dec = L_cam + T_cam * shade(scene, hit, hit_idx, E)[0]
-    torch.manual_seed(0)
-    lob = render(scene, *(t.contiguous() for t in two_pass(lobes, scene, solid, cos)[1:]))[0]
     scale, res = torch.quantile(cas[d].max(-1).values, 0.99), math.isqrt(len(cas))
-    tiles = [tonemap(x, scale, res) for x in (cas, dec, lob, 4 * (dec - cas).abs())]
+    tiles = [tonemap(x, scale, res) for x in (cas, dec, 4 * (dec - cas).abs())]
     Image.fromarray(np.concatenate(tiles, 1)).save(path)
-    return f"{path} (cascade | decoder | rung 3 lobes | 4x decoder error): " + ", ".join(
-        f"{m} picture rel L1 {(x[d] - cas[d]).abs().sum() / cas[d].sum():.4f}, brightness {x[d].sum() / cas[d].sum():.4f}"
-        for m, x in (("decoder", dec), ("lobes", lob)))
+    return (f"{path} (cascade | decoder | 4x decoder error): decoder picture rel L1 "
+            f"{(dec[d] - cas[d]).abs().sum() / cas[d].sum():.4f}, brightness {dec[d].sum() / cas[d].sum():.4f}")
 
 
 def timed(f, reps=10):
@@ -565,10 +554,9 @@ def evaluate(model, tag, tiers=None):
             for label, r in rooms:
                 print(f"  {label}: irradiance {tier_line(*irradiance_error(model, [r]))}")
 
-    lobes = load_lobes()
     shown = tiers["held-out seeds"][:2] + tiers["held-out combination"][:1] + tiers["never trained"]
     for label, room in shown:
-        print(picture(model, lobes, room.scene, room, f"out/decoder/{label}{tag}.png", solid, cos))
+        print(picture(model, room.scene, room, f"out/decoder/{label}{tag}.png"))
 
     # Frame time. The conv net runs when the scene changes. The decoder runs per pixel, every frame.
     small = next(r for _, r in tiers["held-out seeds"] if r.scene["sigma"].shape[0] == 32)
