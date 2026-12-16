@@ -5,7 +5,8 @@ Run:
     uv run python train_decoder.py train --minutes 60 --level0 one  # train on a pool of rooms, then evaluate
     uv run python train_decoder.py contact             # 24 wide rooms by the exact cascade, to check by eye
     uv run python train_decoder.py contact --chairs 0.5  # the same for 24 rooms of the chairs family
-    uv run python train_decoder.py check               # self-check of per-light targets and symmetry
+    uv run python train_decoder.py check               # self-check of per-light targets, symmetry and channel swaps
+    uv run python train_decoder.py train --arch perchannel  # one network per color channel; see PerChannel
     uv run python train_decoder.py eval                # evaluate a saved checkpoint again
     uv run python train_decoder.py train --loss l1     # the first run's relative L1 loss instead of relative L2
     uv run python train_decoder.py compare --tags "" _x   # checkpoints side by side on held-out rooms
@@ -146,6 +147,79 @@ class Decoder(nn.Module):
         """Multiply-adds times 2 per point in the MLP, plus 8 corner weights times the features for trilinear reads."""
         mlp = sum(2 * m.in_features * m.out_features for m in self.mlp if isinstance(m, nn.Linear))
         return mlp, LEVELS * FEAT * 8 * 2
+
+
+class PerChannel(nn.Module):
+    """Decoder's interface, run once per color channel with shared weights, after Gai et al. 2025 (arXiv 2508.08826).
+
+    Light transport is independent per color channel, so one network that sees one channel's emission and albedo
+    can serve all three. A density trunk reads sigma once per scene, and its features guide the channel trunk at
+    every level. The channel trunk and the decoder run on the three channels as a batch of three, so swapping two
+    input channels swaps the same two output channels exactly, before any training. The joint network mixes all
+    nine input channels in its first layer, and model_wide.pt learned to ignore their color.
+    Sharing the density is exact only when sigma is the same in every channel. A tinted scene, such as the
+    Cornell box's glass cube, runs the density trunk per channel instead, which is exact too and costs a bit more.
+    Widths: C channels in the channel trunk, D in the density trunk, FC features per level and channel, and
+    H in the decoder's hidden layers. They keep the per-pixel cost near the joint network's.
+    On MPS a 3D convolution costs about the same at 16 channels as at 32, even pointwise, so a batch of three
+    at full resolution costs about three times the joint network. So only the density trunk works at full
+    resolution, and level0 applies to it alone. Level 0's features come from it, the same for every channel:
+    contact shadows are geometry. The channel trunk starts at level 1, on emission and albedo averaged over
+    2 x 2 x 2 voxels, where a batch of three costs an eighth as much.
+    """
+
+    def __init__(self, C=16, D=16, FC=8, H=40, level0="full"):
+        super().__init__()
+        self.level0, self.nb0, self.fc = level0, {"full": 2, "one": 1, "none": 0}[level0], FC
+        self.dstem = nn.Conv3d(1, D, 3, padding=1)
+        self.dconvs = nn.ModuleList(nn.Conv3d(D, D, 3, padding=1) for _ in range(4))
+        self.ddown = nn.Conv3d(D, D, 2, stride=2)
+        self.head0 = nn.Conv3d(D, FC, 1)
+        self.stem = nn.Conv3d(2 + D, C, 3, padding=1)
+        self.convs = nn.ModuleList(nn.Conv3d(C, C, 3, padding=1) for _ in range(4))
+        self.down = nn.Conv3d(C, C, 2, stride=2)
+        self.guide = nn.Conv3d(D, C, 1)
+        self.head = nn.Conv3d(C + D, FC, 1)
+        self.mlp = nn.Sequential(nn.Linear(LEVELS * FC + 6, H), nn.ReLU(), nn.Linear(H, H), nn.ReLU(), nn.Linear(H, 1))
+
+    def trunk(self, h, convs, i):
+        nb = self.nb0 if i == 0 else 2
+        for a, b in zip(convs[0:2 * nb:2], convs[1:2 * nb:2]):
+            h = h + b(F.relu(a(h)))
+        return h
+
+    def encode(self, scene, scale):
+        sig = scene["sigma"] / SOLID
+        # One density pass when sigma is gray, else one per channel. Either way it lines up with the channel batch.
+        sig = sig[..., :1] if (sig == sig[..., :1]).all() else sig
+        d = self.trunk(F.relu(self.dstem(sig.permute(3, 0, 1, 2)[:, None])), self.dconvs, 0)
+        feats = [self.head0(d).expand(3, -1, -1, -1, -1)]
+        # Each channel's emission and albedo at level 1's spacing, as a batch of three: (3, 2, n/2, n/2, n/2).
+        x = F.avg_pool3d(torch.stack([scene["emission"] / scale, scene["albedo"]]).permute(4, 0, 1, 2, 3), 2)
+        for i in range(1, LEVELS):
+            d = self.trunk(F.relu(self.ddown(d)), self.dconvs, i)
+            de = d.expand(3, -1, -1, -1, -1)
+            h = F.relu(self.stem(torch.cat([x, de], 1))) if i == 1 else F.relu(self.down(h))
+            h = self.trunk(h + self.guide(d), self.convs, i)
+            feats.append(self.head(torch.cat([h, de], 1)))
+        return feats
+
+    def encoder_params(self):
+        return sum(p.numel() for p in self.parameters()) - sum(p.numel() for p in self.mlp.parameters())
+
+    def decode(self, feats, o, n, scale):
+        g = (o / (feats[0].shape[-1]) * 2 - 1).flip(-1).reshape(1, -1, 1, 1, 3).expand(3, -1, -1, -1, -1)
+        f = [F.grid_sample(v, g, align_corners=False, padding_mode="border").reshape(3, self.fc, -1).transpose(1, 2) for v in feats]
+        x = torch.cat(f + [torch.cat([n, o - o.floor()], -1).expand(3, -1, -1)], -1)
+        return scale * F.softplus(self.mlp(x)[..., 0].T)
+
+    def flops(self):
+        """As Decoder.flops, for all three channels."""
+        mlp = sum(2 * m.in_features * m.out_features for m in self.mlp if isinstance(m, nn.Linear))
+        return 3 * mlp, 3 * LEVELS * self.fc * 8 * 2
+
+
+ARCHS = {"joint": Decoder, "perchannel": PerChannel}
 
 
 def rel_l1(a, y):
@@ -368,6 +442,31 @@ def irradiance_error(model, rooms, P=16384):
     return e / t, rows
 
 
+def chroma(E):
+    """Mean over points of (max - min) / max of the RGB irradiance. Gray is 0."""
+    return ((E.amax(-1) - E.amin(-1)) / E.amax(-1).clamp(min=1e-6)).mean().item()
+
+
+@torch.no_grad()
+def color_line(model, rows):
+    """Output chroma against target chroma, and the channel-swap probe.
+
+    The probe swaps red and blue in the scene's emission, albedo and sigma, and decodes again. Light transport is
+    independent per channel, so the right answer is the first output with red and blue swapped. It reports how far
+    the new output is from that, and from the unchanged first output. Near 0 against the swap means the model reads
+    color, and near 0 against the unchanged output means it ignores it. The first output against its own swap gives the scale.
+    """
+    rb = [2, 1, 0]
+    y, p = (torch.cat([r[k] for r in rows]) for k in (3, 4))
+    swapped = []
+    for room, o, n, _, _ in rows:
+        scene = dict(room.scene, **{k: room.scene[k][..., rb].contiguous() for k in ("emission", "albedo", "sigma")})
+        swapped.append(model.decode(model.encode(scene, room.scale), o, n, room.scale))
+    s = torch.cat(swapped)
+    return (f"chroma {chroma(p):.3f} against the target's {chroma(y):.3f}; red-blue swap: against the swapped output "
+            f"{rel_l1(s, p[:, rb]):.4f}, against the unchanged output {rel_l1(s, p):.4f}, output against its own swap {rel_l1(p[:, rb], p):.4f}")
+
+
 @torch.no_grad()
 def breakdown(rows):
     """Where the held-out error sits: by how enclosed a point is, and by how fast the light changes across its face.
@@ -443,6 +542,7 @@ def evaluate(model, tag, tiers=None):
     for name, rooms in tiers.items():
         e, rows = irradiance_error(model, [r for _, r in rooms])
         print(f"{name} ({len(rooms)} rooms): irradiance {tier_line(e, rows)}")
+        print(f"  color: {color_line(model, rows)}")
         if name == "held-out seeds":
             print("\n".join(breakdown(rows[:8])))
         elif name == "never trained":
@@ -498,11 +598,31 @@ def contact(count=24, cols=6, family="wide"):
 
 
 @torch.no_grad()
+def check_swap(P=8192):
+    """PerChannel at initialization: swapping red and blue in the input swaps them in the output, to float rounding.
+    It holds by construction, so it needs no training. The Cornell box's tinted glass takes the per-channel density path."""
+    torch.manual_seed(0)
+    m, rb = PerChannel().to(DEV), [2, 1, 0]
+    cornell = cornell_box(64, DEV)
+    for name, scene in (("chairs s4", mix(4, "chairs")[0]), ("Cornell", cornell)):
+        o, n = sample_faces(surface(scene), P, torch.Generator(device=DEV).manual_seed(0))
+        p = m.decode(m.encode(scene, 1.0), o, n, 1.0)
+        sw = dict(scene, **{k: scene[k][..., rb].contiguous() for k in ("emission", "albedo", "sigma")})
+        q = m.decode(m.encode(sw, 1.0), o, n, 1.0)
+        err, spread = (q - p[:, rb]).abs().max().item(), (p - p[:, rb]).abs().max().item()
+        print(f"channel swap, {name}: swapped output against the swapped input's output, max difference {err:.1e}; "
+              f"the output's own red-blue difference {spread:.1e}")
+        # The second number shows the channels do differ, so the first isn't zero only because the output is gray.
+        assert err <= 1e-6 * p.abs().max().item() and spread > 0
+
+
+@torch.no_grad()
 def check(P=16384):
-    """Self-checks of the pool's two shortcuts, with no training.
+    """Self-checks of the pool's two shortcuts and of PerChannel's channel swaps, with no training.
     Linearity: a room traced once per light and recolored must match a full trace of the recolored room.
     Symmetry: a rotated room's target, carried over by transform, must match a fresh trace of the rotated room,
     up to ray noise and the direction grid's slight asymmetry."""
+    check_swap()
     solid, cos = weights()
     g = torch.Generator(device=DEV).manual_seed(1)
     seed = next(s for s in range(100) if len(mix(s, "wide")[1]["lights"]) >= 4)
@@ -527,7 +647,7 @@ def check(P=16384):
               f"{rel_l1(y, yr).item():.4f}, brightness {(y.sum() / yr.sum()).item():.4f}")
 
 
-def overfit(steps, loss_name):
+def overfit(steps, loss_name, arch="joint"):
     """Train on one room's fixed points until the decoder fits them: the gate before the full run."""
     solid, cos = weights()
     seed = next(s for s in range(100) if len(procgen.generate(FAMILY, s, N)[1]["blockers"]) >= 4)
@@ -535,7 +655,7 @@ def overfit(steps, loss_name):
     g = torch.Generator(device=DEV).manual_seed(0)
     o, n = sample_faces(room.faces, 65536, g)
     y = room.target(o, n, K_EVAL)
-    model = Decoder().to(DEV)
+    model = ARCHS[arch]().to(DEV)
     opt = torch.optim.Adam(model.parameters(), lr=5e-4)
     t0 = time.time()
     for step in range(1, steps + 1):
@@ -554,12 +674,12 @@ def overfit(steps, loss_name):
         p = model.decode(model.encode(room.scene, room.scale), o, n, room.scale)
         y2 = room.target(o, n, K_EVAL, seed=1)
     print(f"room seed {seed}: overfit rel L1 on all 65536 points {rel_l1(p, y):.4f}, "
-          f"noise floor (a second target) {rel_l1(y2, y):.4f}")
+          f"noise floor (a second target) {rel_l1(y2, y):.4f}, chroma {chroma(p):.3f} against the target's {chroma(y):.3f}")
 
 
 def load(tag):
     ck = torch.load(f"out/decoder/model{tag}.pt")
-    model = Decoder(level0=ck.get("level0", "full")).to(DEV)
+    model = ARCHS[ck.get("arch", "joint")](level0=ck.get("level0", "full")).to(DEV)
     model.load_state_dict(ck["state"])
     return model.eval()
 
@@ -623,6 +743,9 @@ def main():
                     help="8 rotations and mirrors, or only the 4 mirrors that are exact for the direction grid")
     ap.add_argument("--chairs", type=float, default=0.0,
                     help="share of the wide family's rooms that get FromThinAir chairs; with contact, show chairs rooms")
+    ap.add_argument("--arch", choices=tuple(ARCHS), default="joint",
+                    help="joint: one network over all nine input channels. perchannel: one network per color channel, "
+                         "with shared weights and a shared density trunk; see PerChannel")
     ap.add_argument("--teacher", choices=("direct", "cascade"),
                     help="the target's light: small lights sampled directly (the default), or the cascade alone, as "
                          "checkpoints before it were trained. eval takes it from the checkpoint")
@@ -652,18 +775,18 @@ def main():
         check()
         return
     if args.cmd == "overfit":
-        overfit(args.steps, args.loss)
+        overfit(args.steps, args.loss, args.arch)
         return
     if args.cmd == "train":
         solid, cos = weights()
-        model = Decoder(level0=args.level0).to(DEV)
+        model = ARCHS[args.arch](level0=args.level0).to(DEV)
         tiers = make_tiers(solid, cos)
         pool = Pool(train_scenes(), args.pool, args.refresh, solid, cos, args.symmetries)
         steps, secs, t_data = train_loop(model, pool, args.minutes, args.points, args.rays, args.loss, tier_rooms(tiers))
         os.makedirs("out/decoder", exist_ok=True)
         torch.save({"state": model.state_dict(), "steps": steps, "secs": secs, "rays": args.rays, "loss": args.loss,
                     "points": args.points, "level0": args.level0, "pool": args.pool, "refresh": args.refresh,
-                    "symmetries": args.symmetries, "chairs": args.chairs,
+                    "symmetries": args.symmetries, "chairs": args.chairs, "arch": args.arch,
                     "teacher": args.teacher},
                    f"out/decoder/model{args.tag}.pt")
         print(f"trained {steps} steps in {secs:.0f} s, {secs / steps * 1e3:.0f} ms/step, "

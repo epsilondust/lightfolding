@@ -505,3 +505,40 @@ A new run needs the user's approval. I would build color into the architecture r
 - I rate it less likely to work. The recolored stream already gives the model uncorrelated light colors, and it still settled on gray.
 
 Either way, the next run should report the channel-swap probe and the per-set chroma as standard checks next to rel L1 and brightness.
+
+## Per-channel architecture (Dec 15)
+
+`train_decoder.py --arch perchannel` builds `PerChannel`, after Gai et al. 2025 (arXiv 2508.08826). It runs one network per color channel with shared weights, so it cannot ignore color the way `model_wide.pt` did. Swapping two input channels swaps the same two output channels exactly, by construction. The joint network stays the default. No training was run beyond the smoke tests below.
+
+### Layout
+
+- A density trunk reads sigma once per scene. When sigma is tinted, as in the Cornell box's glass cube, it runs once per channel instead. That is exact too.
+- The channel trunk runs on each channel's emission and albedo, as a batch of three, guided by the density features at every level.
+- On MPS a 3D convolution costs about the same at 16 channels as at 32, even pointwise. So a batch of three at full resolution cost about 3.7 times the joint step. Only the density trunk now works at full resolution. Level 0's features come from it alone, the same for every channel. The channel trunk starts at level 1, on emission and albedo averaged over 2 × 2 × 2 voxels.
+- The decoder runs once per channel: 8 features per level and channel, plus the normal and the position in the voxel, then 40, 40 and 1.
+
+### Size and cost
+
+| | joint | per-channel |
+|---|---|---|
+| encoder parameters | 127,280 | 68,464 |
+| decoder MLP parameters | 8,899 | 3,241 |
+| MLP FLOPs per pixel | 17,536 | 18,960 |
+| trilinear reads per pixel, FLOPs | 1,024 | 1,536 |
+| training step at 32³, 32k points | 40 ms | 73 ms |
+| training step at 64³, 32k points | 259 ms | 336 ms |
+
+### Smoke tests
+
+`overfit` on its rung 3 room (seed 0), relative L2 loss:
+
+| steps | joint rel L1 | joint chroma | per-channel rel L1 | per-channel chroma |
+|---|---|---|---|---|
+| 300 | 0.084 | 0.475 | 0.251 | 0.000 |
+| 2000 | 0.031 | 0.476 | 0.054 | 0.471 |
+
+The target's chroma is 0.476, and the noise floor is 0.013. The per-channel model stays gray for about 900 steps, then picks up color. This room flatters the joint network. Every rung 3 room has the same light colors, so the joint network can output one fixed color. The per-channel network has to carry each light's color through the pyramid.
+
+### Evaluation
+
+Every eval tier now also prints the output's chroma against the target's, and the red-blue swap probe from the section above. On two wide held-out rooms, `model_wide.pt` gives chroma 0.009 against the target's 0.249, and the swap moves its output by 0.0075 against a true swap's 0.0043, which confirms the earlier finding.
