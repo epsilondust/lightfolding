@@ -4,6 +4,7 @@ Run:
     uv run python train_decoder.py overfit             # train on one room, as a gate
     uv run python train_decoder.py train --minutes 60 --level0 one  # train on a pool of rooms, then evaluate
     uv run python train_decoder.py contact             # 24 wide rooms by the exact cascade, to check by eye
+    uv run python train_decoder.py contact --chairs 0.5  # the same for 24 rooms of the chairs family
     uv run python train_decoder.py check               # self-check of per-light targets and symmetry
     uv run python train_decoder.py eval                # evaluate a saved checkpoint again
     uv run python train_decoder.py train --loss l1     # the first run's relative L1 loss instead of relative L2
@@ -472,22 +473,22 @@ def evaluate(model, tag, tiers=None):
 
 
 @torch.no_grad()
-def contact(count=24, cols=6):
-    """count wide rooms of the training mix, each rendered with the exact cascade and labeled, for a check by eye."""
+def contact(count=24, cols=6, family="wide"):
+    """count rooms of a family, each rendered with the exact cascade and labeled, for a check by eye."""
     solid, cos = weights()
     tiles = []
     for s in range(count):
-        scene, p = mix(s, "wide")
+        scene, p = mix(s, family)
         L0, b, _ = light_grid(scene, solid, cos)
         img = Image.fromarray(dataset_picture(scene, L0, b))
         kinds = ", ".join(sorted({l["kind"] for l in p["lights"]}))
         text = f"s{s} {p['n']}^3 {len(p['lights'])} lights{' (dominant)' if p['dominant'] is not None else ''}" \
-               f"{', open front' if p['open_front'] else ''}\n{kinds}"
+               f"{', open front' if p['open_front'] else ''}{', %d chairs' % len(p['chairs']) if 'chairs' in p else ''}\n{kinds}"
         ImageDraw.Draw(img).multiline_text((4, 2), text, fill=(255, 255, 0))
         tiles.append(np.asarray(img))
     rows = [np.concatenate(tiles[i:i + cols], 1) for i in range(0, count, cols)]
     os.makedirs("out/decoder", exist_ok=True)
-    path = "out/decoder/wide_contact_sheet.png"
+    path = f"out/decoder/{family}_contact_sheet.png"
     Image.fromarray(np.concatenate(rows, 0)).save(path)
     print(f"saved {path}")
 
@@ -616,6 +617,8 @@ def main():
     ap.add_argument("--refresh", type=int, default=16, help="steps between replacing the pool's oldest room")
     ap.add_argument("--symmetries", type=int, choices=(4, 8), default=8,
                     help="8 rotations and mirrors, or only the 4 mirrors that are exact for the direction grid")
+    ap.add_argument("--chairs", type=float, default=0.0,
+                    help="share of the wide family's rooms that get FromThinAir chairs; with contact, show chairs rooms")
     ap.add_argument("--tag", default="")
     ap.add_argument("--rays", type=int, default=K_TRAIN, help="near-field rays per training target, a square")
     ap.add_argument("--loss", choices=("l1", "l2"), default="l2",
@@ -625,8 +628,16 @@ def main():
     if args.cmd == "compare":
         compare(args.tags)
         return
-    if args.cmd in ("contact", "check"):
-        (contact if args.cmd == "contact" else check)()
+    if args.chairs > 0:
+        # The chairs family takes its share out of the wide family's. Left at 0, the mix stays exactly as it was.
+        global MIX
+        MIX = {"wide": MIX["wide"] * (1 - args.chairs), "chairs": MIX["wide"] * args.chairs} | {
+            k: v for k, v in MIX.items() if k != "wide"}
+    if args.cmd == "contact":
+        contact(family="chairs" if args.chairs > 0 else "wide")
+        return
+    if args.cmd == "check":
+        check()
         return
     if args.cmd == "overfit":
         overfit(args.steps, args.loss)
@@ -640,7 +651,7 @@ def main():
         os.makedirs("out/decoder", exist_ok=True)
         torch.save({"state": model.state_dict(), "steps": steps, "secs": secs, "rays": args.rays, "loss": args.loss,
                     "points": args.points, "level0": args.level0, "pool": args.pool, "refresh": args.refresh,
-                    "symmetries": args.symmetries},
+                    "symmetries": args.symmetries, "chairs": args.chairs},
                    f"out/decoder/model{args.tag}.pt")
         print(f"trained {steps} steps in {secs:.0f} s, {secs / steps * 1e3:.0f} ms/step, "
               f"{t_data / secs:.0%} of the time making targets; saved out/decoder/model{args.tag}.pt")

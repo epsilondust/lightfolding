@@ -14,6 +14,7 @@ Families, one per rung of the ladder in notes/step4-general-model-plan.md:
     rung3  the fixed pillars with their fixed lights, plus a random set of blockers
     rung4  everything random
     wide   everything the decoder has to read, varied: see wide()
+    chairs a wide room with 2 to 6 chairs from FromThinAir standing on its floor: see procgen_chairs.py
 """
 
 import numpy as np
@@ -21,7 +22,7 @@ import torch
 
 from scene import SOLID
 
-FAMILIES = ("rung1", "rung2", "rung3", "rung4", "wide")
+FAMILIES = ("rung1", "rung2", "rung3", "rung4", "wide", "chairs")  # new families go last: the index seeds the rng
 WALL, FLOOR, CEILING = (0.6, 0.6, 0.62), (0.5, 0.5, 0.52), (0.75, 0.75, 0.75)
 BLOCK_LIGHT = (3.0, 2.1, 1.2)  # rung 1's fixed glow, the hero room's warm pillar
 # Rung 1's block side at 32^3. A 3^3 block spans about one direction texel at every level,
@@ -267,8 +268,13 @@ def held_combination(params):
 def generate(family, seed, n=32, device="cpu"):
     assert family in FAMILIES, family
     rng = np.random.default_rng([FAMILIES.index(family), seed])
-    if family == "wide":
+    if family in ("wide", "chairs"):
         sigma, emission, albedo_, params = wide(rng, n)
+        if family == "chairs":
+            import procgen_chairs  # only here, since a chair not cached yet needs FromThinAir and torch
+
+            # The chairs keep clear of everything wide() made, so no light is ever covered.
+            params["chairs"] = procgen_chairs.place(rng, n, sigma, albedo_, int(rng.integers(2, 7)), n // 4, albedo)
         eye = np.array([n / 2, n / 3, 1.2], np.float32)
         scene = {k: torch.from_numpy(v).to(device) for k, v in
                  (("emission", emission), ("sigma", sigma), ("albedo", albedo_), ("eye", eye))}
@@ -304,14 +310,25 @@ if __name__ == "__main__":
     # Self-check: every family generates, deterministically, with no light in a wall and the eye in air.
     for fam in FAMILIES:
         for seed in range(50):
-            n = 64 if fam == "wide" and seed % 5 == 0 else 32
+            n = 64 if fam in ("wide", "chairs") and seed % 5 == 0 else 32
             a, p = generate(fam, seed, n)
             b, _ = generate(fam, seed, n)
             assert all(torch.equal(a[k], b[k]) for k in a), "not deterministic"
             e = a["eye"].long()
             assert (a["sigma"][e[0], e[1], e[2]] == 0).all(), "eye inside geometry"
             assert (a["emission"].sum(-1) > 0).any(), "no light"
-            if fam == "wide":
+            if fam == "chairs":
+                import procgen_chairs
+
+                # Each placed chair's voxels are solid, in its own albedo, exactly where its stamp says.
+                assert p["chairs"], "no chair placed"
+                for c_seed, turn, x0, z0, alb in p["chairs"]:
+                    s = torch.from_numpy(np.rot90(procgen_chairs.stamp(c_seed, n), turn, axes=(0, 2)).copy())
+                    sx, sy, sz = s.shape
+                    region = (slice(x0, x0 + sx), slice(1, 1 + sy), slice(z0, z0 + sz))
+                    assert (a["sigma"][region][..., 0][s] == SOLID).all(), "a chair voxel is missing"
+                    assert torch.allclose(a["albedo"][region][s], torch.tensor(alb)), "a chair voxel has the wrong albedo"
+            if fam in ("wide", "chairs"):
                 # Each light has its own color, so the decoder's training can tell them apart by emission.
                 colors = torch.unique(a["emission"].reshape(-1, 3), dim=0)
                 assert len(colors) == len(p["lights"]) + 1, "a light was covered or two share a color"

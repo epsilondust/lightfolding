@@ -1,0 +1,3 @@
+[submodule "external/FromThinAir"]
+	path = external/FromThinAir
+	url = https://github.com/epsilondust/FromThinAir.git
