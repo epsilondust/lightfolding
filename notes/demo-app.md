@@ -313,3 +313,12 @@ Another training run shared the GPU during these, so both models' times run a li
 - **The scene change is faster.** The channel trunk works only at levels 2 and 3.
 
 The picture is `out/demo/living_room_perchannel.png`. The per-channel model renders this room too bright, with rel L1 1.81 and brightness 2.3 against the reference, so it looks worse than wide.
+
+## No more square grid (Dec 16)
+
+The faint square grid on flat walls and the rug came from the decoder's offset-in-voxel input. `notes/step4-per-pixel-decoder.md` has the diagnosis. All four decoder paths now feed that input as a constant, matching PyTorch's `voxel_offset`: `decode`, `decodeChannels`, `decodePixels` and `decodePixelsPerChannel`.
+
+- **Checks against PyTorch, living room:** wide rel L1 0.0014, brightness 1.0007. perchannel2 rel L1 0.0013, brightness 0.9992.
+- **Checks against PyTorch, starter room 32³:** wide 0.0004. perchannel2 0.0006.
+- **Change in the app's output:** wide's living room irradiance moved by rel L1 0.048 and got 3% brighter.
+- **Pictures:** `out/demo/living_room_wide_nooffset.png` and `out/demo/living_room_perchannel_nooffset.png`. The grid is gone from the walls and the rug.

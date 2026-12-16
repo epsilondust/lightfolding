@@ -104,6 +104,15 @@ class Room:
         return (first_hit(self.near.code, a, d, INTERVAL0)[0] > 0).float().reshape(-1, K).mean(1)
 
 
+def voxel_offset(n):
+    """The MLP's offset-inside-the-voxel input, held constant: 0.5 along the face, 0 along the normal, where face points sit.
+    The true offset, o - o.floor(), jumps from 1 to 0 at every voxel boundary. The MLP learned it as a ramp inside each
+    voxel, which drew a faint square grid on flat walls, one voxel apart. Holding it constant left held-out rel L1 the same,
+    0.2440 against 0.2439 for model_wide.pt. shortcut: the 3 inputs are still there for old checkpoints; drop them
+    at the next retrain, see notes/step4-per-pixel-decoder.md."""
+    return 0.5 * (1 - n.abs())
+
+
 def run_mlp(mlp, x, rows=32768):
     """mlp over the rows of x, at most rows at a time. On MPS a small MLP's backward pass slows sharply past
     about 32k rows: 98k rows took 21 ms in one call and 5.7 ms in three. The result is the same."""
@@ -148,7 +157,7 @@ class Decoder(nn.Module):
     def decode(self, feats, o, n, scale):
         g = (o / (feats[0].shape[-1]) * 2 - 1).flip(-1).reshape(1, -1, 1, 1, 3)
         f = [F.grid_sample(v, g, align_corners=False, padding_mode="border").reshape(FEAT, -1).T for v in feats]
-        return scale * F.softplus(run_mlp(self.mlp, torch.cat(f + [n, o - o.floor()], -1)))
+        return scale * F.softplus(run_mlp(self.mlp, torch.cat(f + [n, voxel_offset(n)], -1)))
 
     def flops(self):
         """Multiply-adds times 2 per point in the MLP, plus 8 corner weights times the features for trilinear reads."""
@@ -226,7 +235,7 @@ class PerChannel(nn.Module):
     def decode(self, feats, o, n, scale):
         g = (o / (feats[0].shape[-1]) * 2 - 1).flip(-1).reshape(1, -1, 1, 1, 3).expand(3, -1, -1, -1, -1)
         f = [F.grid_sample(v, g, align_corners=False, padding_mode="border").reshape(3, self.fc, -1).transpose(1, 2) for v in feats]
-        x = torch.cat(f + [torch.cat([n, o - o.floor()], -1).expand(3, -1, -1)], -1)
+        x = torch.cat(f + [torch.cat([n, voxel_offset(n)], -1).expand(3, -1, -1)], -1)
         return scale * F.softplus(run_mlp(self.mlp, x).reshape(3, -1).T)
 
     def flops(self):

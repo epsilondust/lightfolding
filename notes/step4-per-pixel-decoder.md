@@ -775,3 +775,34 @@ The model size is unchanged: 18,960 FLOPs per pixel in the MLP, 68,600 encoder p
 The 1-hour run's weak scores came mostly from too few steps. Given 40,000 steps, the per-channel model reads color exactly and is more accurate than the wide model on every held-out tier and on Cornell. It still trails the wide model on the hero room and the living room.
 
 The open faults are the living room's excess on faces the camera cannot see, the horizontal banding, and dark surfaces that come out too bright. Of these, only the banding has a named suspect, `--channel-start 2`.
+
+## The square banding: the offset-in-voxel input (Dec 16)
+
+Flat walls, the ceiling and the rug showed a faint square grid, both in the app and in the PyTorch mesh pictures. Both models had it. The cascade pictures were smooth.
+
+### Cause
+
+The decoder's last 3 inputs were the point's offset inside its voxel, `o - o.floor()`. That value jumps from 1 back to 0 at every voxel boundary. The MLP learned it as a ramp inside each voxel, so its output was a sawtooth with a period of 1 voxel.
+
+Training points were already jittered across each face, so missing sub-voxel coverage was not the cause. Nothing in training ties the output just before a boundary to the output just after it.
+
+### Evidence
+
+I decoded along a 12-voxel line on the living room's largest wall, every 1/16 voxel. The plot is `out/decoder/banding_profile.png`. The table gives the mean step across voxel boundaries over the mean step elsewhere. A smooth curve gives about 1.
+
+| decoding | wide | perchannel2 |
+|---|---|---|
+| target, 4096 near-field rays | 1.1 | 1.1 |
+| as trained | 3.2 | 17.5 |
+| offset input held constant | 1.0 | 1.1 |
+| features held at the voxel center | 44.5 | 34.4 |
+
+So the trilinear features are smooth, and the offset input alone makes the steps. On the ceiling the as-trained ratios were 13.4 and 4.2.
+
+The input bought nothing. On 8 held-out rooms, holding it constant gives rel L1 0.2439 against 0.2440 for `model_wide.pt`, and 0.1753 against 0.1754 for `model_perchannel2.pt`.
+
+### Fix, with no retrain
+
+`voxel_offset(n)` in `train_decoder.py` now feeds a constant: 0.5 along the face, and 0 along the normal, where training's face points sit. Both `Decoder.decode` and `PerChannel.decode` use it, and so do the app's four decoder paths. Old checkpoints keep working.
+
+**Still to do at the next real retrain: drop the 3 offset inputs.** The MLP's first layer goes from 70 inputs to 67 for the joint network, and from 38 to 35 for the per-channel model. The app's kernels and `packMLP` padding need the same change, and so does the `voxel_offset` call in both `decode` methods. A constant input only feeds the first layer's bias, so a model trained without it loses nothing.

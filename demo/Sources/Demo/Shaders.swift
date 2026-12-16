@@ -16,7 +16,7 @@ struct Uniforms {
 // The decoder MLP, as in train_decoder.Decoder.decode: 4 levels of 16 features read trilinearly at the point,
 // then the normal and the point's offset inside its voxel, through 70 -> 64 -> 64 -> 3 and a softplus.
 // Weights are PyTorch's Linear layout, [out][in], at the offsets in u.mlp: weight then bias per layer.
-// The MLP's input at a point, all but the normal: the features, then the point's offset inside its voxel.
+// The MLP's input at a point, all but the normal and the offset: the features of the 4 levels.
 void features(thread float* x, float3 p, constant Uniforms& u, array<texture3d<float>, 16> feats, sampler s) {
     // grid_sample with align_corners=False and border padding is the texture's own normalized, clamped lookup.
     float3 uvw = p / u.n;
@@ -24,9 +24,11 @@ void features(thread float* x, float3 p, constant Uniforms& u, array<texture3d<f
         float4 f = feats[i].sample(s, uvw);
         x[4 * i] = f.x; x[4 * i + 1] = f.y; x[4 * i + 2] = f.z; x[4 * i + 3] = f.w;
     }
-    float3 fr = p - floor(p);
-    x[67] = fr.x; x[68] = fr.y; x[69] = fr.z;
 }
+
+// The MLP's offset-inside-the-voxel input, held constant, as train_decoder.voxel_offset: 0.5 along the face and 0
+// along the normal. The true offset jumps at every voxel boundary, which drew a square grid on flat walls.
+float3 voxelOffset(float3 nrm) { return 0.5 * (1 - abs(nrm)); }
 
 float3 mlp(thread const float* x, constant Uniforms& u, constant float* w) {
     float h[64], g[64];
@@ -68,7 +70,7 @@ float3 decodeChannels(float3 p, float3 nrm, constant Uniforms& u, constant float
                 x[8 * l + 4 * k] = f.x; x[8 * l + 4 * k + 1] = f.y; x[8 * l + 4 * k + 2] = f.z; x[8 * l + 4 * k + 3] = f.w;
             }
         }
-        float3 fr = p - floor(p);
+        float3 fr = voxelOffset(nrm);
         x[32] = nrm.x; x[33] = nrm.y; x[34] = nrm.z; x[35] = fr.x; x[36] = fr.y; x[37] = fr.z;
         for (int o = 0; o < 40; o++) {
             float a = w[u.mlp[1] + o];
@@ -93,6 +95,8 @@ float3 decode(float3 p, float3 nrm, constant Uniforms& u, constant float* w,
     float x[70];
     features(x, p, u, feats, s);
     x[64] = nrm.x; x[65] = nrm.y; x[66] = nrm.z;
+    float3 fr = voxelOffset(nrm);
+    x[67] = fr.x; x[68] = fr.y; x[69] = fr.z;
     return mlp(x, u, w);
 }
 
@@ -275,8 +279,8 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
                     x[4 * f] = v.x; x[4 * f + 1] = v.y; x[4 * f + 2] = v.z; x[4 * f + 3] = v.w;
                 }
                 x[64 + i] = sign(N[i]);
-                float3 fr = p - floor(p);
-                x[67] = fr.x; x[68] = fr.y; x[69] = fr.z;
+                x[67] = x[68] = x[69] = 0.5;  // voxelOffset of the axis normal
+                x[67 + i] = 0;
             }
             r++;
         }
@@ -341,8 +345,8 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
                     }
                 }
                 x[32 + i] = sign(N[i]);
-                float3 fr = p - floor(p);
-                x[35] = fr.x; x[36] = fr.y; x[37] = fr.z;
+                x[35] = x[36] = x[37] = 0.5;  // voxelOffset of the axis normal
+                x[35 + i] = 0;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
