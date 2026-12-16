@@ -148,14 +148,15 @@ For this trial, the contact rays act only as a visibility factor. The app multip
 ### How it runs
 
 ```
-uv run python demo/export.py fine out/living_room_64/occupancy_512.npz out/demo/living_room_fine.bin
+blender -b out/living_room/living_room_voxels.blend --python demo/living_room.py -- 512 out/demo/living_room_fine.bin --fine
 uv run python demo/export.py weights out/decoder/model_perchannel2.pt out/demo/weights_perchannel
 demo/.build/release/Demo --room out/demo/living_room --weights out/demo/weights_perchannel --fine out/demo/living_room_fine.bin --contact
 ```
 
-- **The rays.** They are `mesh_picture`'s: from the mesh point itself, 1.5 fine voxels out along the smooth normal, then K cosine rays out to 4 voxels, through occupancy.py's 512³ grid. That grid takes 128 MB as a texture.
+- **The rays.** They are `mesh_picture`'s: from the mesh point itself, 1.5 fine voxels out along the smooth normal, then K cosine rays out to 4 voxels, through a 512³ grid of the room.
 - **Controls.** The `c` key toggles the trial, and `--contact` starts with it on. `--rays` sets K, default 16.
-- **Without the fine grid.** Without `--fine`, or once a piece has moved (the fine grid is the room as loaded), the rays fall back to the room's own 64³ grid, from the snapped point.
+- **Moving pieces.** `living_room.py --fine` writes one byte per fine voxel: bit 0 where the base room is opaque, and above it the piece that owns the voxel. At each scene change, the app's `stampFine` kernel rebuilds the grid with each piece shifted by its box's move. It's the same base-plus-sprites scheme the coarse grid uses. With every piece in place, the file matches occupancy.py's grid voxel for voxel. The export takes 9 s.
+- **Without the fine grid.** Without `--fine`, the rays use the room's own 64³ grid, from the snapped point.
 - **Meshes only.** It runs on the mesh path only.
 
 ### Check
@@ -190,6 +191,25 @@ The filter costs 2.8 ms at 1080p, taking the frame from 26.8 ms to 29.6 ms.
 | on, fine grid, 64 rays | 77.8 ms |
 | on, the room's own 64³ grid, 16 rays | 10.0 ms |
 
-Each fine-grid ray costs about 1.15 ms at 1080p, because a 4-voxel ray walks up to 32 fine voxels through a 128 MB texture.
+Those times are from the first version, before the speedup below.
 
-Skipping empty space would cut that. That means walking the coarse cells and stepping through fine voxels only where a cell holds fine geometry, which needs a 64³ mask built from the fine grid at load.
+### Faster contact rays
+
+The first version walked every fine voxel, which made each fine-grid ray cost about 1.15 ms at 1080p. Two changes followed:
+
+- **Empty-space skipping.** A 128³ mask marks each block of 4³ fine voxels that holds anything. A ray crosses an empty block in one step, landing on the fine voxel where it leaves. Blocks of 8 (one room voxel) measured 21.2 ms a frame, blocks of 4 measured 20.5 ms, and blocks of 2 measured 24.8 ms.
+- **Packing.** The stamped grid keeps 2 × 2 × 2 fine voxels per byte. That cuts it from 128 MB to 16 MB. It didn't change the speed, so the walk is bound by its steps, not by memory.
+
+The app's visibility still matches PyTorch's `NearField` to a mean difference of 0.004. That holds both in place and with the coffee table moved by (−6, 0, 4) voxels, which `--move 1,-6,4` does offscreen.
+
+| contact at 1080p, 16 rays | before | after |
+|---|---|---|
+| with the denoiser | 29.6 ms | 20.9 ms |
+| without it | 26.8 ms | 18.2 ms |
+| 64 rays, with the denoiser | | 49.8 ms |
+
+The contact rays now cost about 10 ms at 16 rays. The rest of the frame is the decoder, at 8.3 ms, and the denoiser, at 2.7 ms.
+
+A scene change now takes 13.0 ms, up from 11.5 ms, because it also stamps the fine grid and its mask.
+
+Tracing at half resolution and upsampling through the denoiser would cut the rays by 4×. The denoised V is smooth enough for that. Its silhouettes would need an edge-aware upsample.

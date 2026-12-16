@@ -5,6 +5,13 @@ voxel sprite, so the app can slide the pieces around. Run from the repo root:
 
 --sky multiplies the daylight, the glowing panel outside the window, after the check against the npz.
 
+The app's contact rays trace a fine grid of the same room, which must follow the pieces as they move:
+
+    blender -b out/living_room/living_room_voxels.blend --python demo/living_room.py -- 512 out/demo/living_room_fine.bin --fine
+
+That writes one byte per fine voxel, x fastest: bit 0 is set where the base room is opaque, and the bits above
+hold the piece that owns the voxel (1 + its index in PIECES), or 0. The app stamps each piece in at its moved place.
+
 It writes <prefix>.bin and <prefix>.json:
   - The base grid is the room with every movable piece left out: its emission, then its albedo, each n^3 float32
     RGBA with x fastest, as the app's textures are. Albedo's alpha is 1 for solid voxels.
@@ -83,6 +90,23 @@ def voxelize(n):
     swap = lambda a: np.ascontiguousarray(a.swapaxes(1, 2))
     c = bpy.context.scene.camera.matrix_world.translation
     return [swap(x) for x in (sigma, albedo, emission, owner, *base)], np.array([c.x, c.z, c.y]) / h
+
+
+def fine(n):
+    """voxelize's pass at a fine size, keeping only what the contact rays need: where the base is opaque, and
+    which piece wrote each voxel last. Only booleans and bytes, so 512^3 fits in memory."""
+    h = float(bpy.context.scene["lf_domain"]) / n
+    base = np.ones((n, n, n), bool)
+    owner = np.zeros((n, n, n), np.uint8)
+    for obj in sorted((o for o in bpy.data.objects if "lf_kind" in o), key=lambda o: ORDER[o["lf_kind"]]):
+        m = (shell_mask if obj["lf_kind"] == "shell" else inside_mask)(obj, n, h)
+        solid, p = obj["lf_kind"] != "air", piece_of(obj)
+        # A later object overwrites a voxel, as in voxelize: a piece takes it, and air or the base frees it.
+        owner[m] = p if solid else 0
+        if p == 0:
+            base[m] = solid
+    code = base.astype(np.uint8) | (owner << 1)
+    return np.ascontiguousarray(code.swapaxes(1, 2).transpose(2, 1, 0))
 
 
 def base_color(mat):
@@ -193,6 +217,11 @@ def rgba(rgb, alpha):
 if __name__ == "__main__":
     args = sys.argv[sys.argv.index("--") + 1:]
     n, prefix = int(args[0]), args[1]
+    if "--fine" in args:
+        code = fine(n)
+        code.tofile(prefix)
+        print(f"saved {prefix}, {n}^3: {(code & 1).mean():.3f} base, {(code > 1).mean():.4f} pieces")
+        sys.exit(0)
     (sigma, albedo, emission, owner, b_sigma, b_albedo, b_emission), eye = voxelize(n)
     ref = np.load("explainer/scenes/living_room_64.npz") if n == 64 else None
     if ref is not None:

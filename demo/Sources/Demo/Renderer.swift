@@ -142,9 +142,12 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// mesh point, as mesh_picture traces them. The c key and --contact turn it on. It is a stand-in until a
     /// far-field model is trained: the model already learned the near field's light, so this darkens corners twice.
     var contact = false
-    /// occupancy.py's fine grid, from export.py fine and --fine, for the contact rays. It is the room as loaded,
-    /// so once a piece moves, the contact rays fall back to the room's own grid.
-    var fineGrid: MTLTexture?
+    /// The contact rays' fine grid, from living_room.py --fine and --fine: the file's grid of base and owners, the
+    /// grid stamped at the pieces' current places at each scene change, and its mask of voxels that hold anything.
+    /// shortcut: the stamp rewrites the grid the frames read, so a frame mid-drag can mix two places; double-buffer
+    /// it if that shows.
+    var fineSource: MTLTexture?, fineGrid: MTLTexture?, fineMask: MTLTexture?
+    let stampFinePipeline: MTLComputePipelineState, maskFinePipeline: MTLComputePipelineState
     var irradiance: MTLTexture?  // decodePixels' output, at the size of the last frame
     lazy var packedMLP: (weights: MTLBuffer, biases: MTLBuffer)? = weights.map(packMLP)
     var gbuffer: [MTLTexture] = []  // point, normal and albedo, then depth, at the size of the last frame
@@ -182,6 +185,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         decodePerChannelPipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "decodePixelsPerChannel")!)
         tracePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "traceNear")!)
         denoisePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "denoiseNear")!)
+        stampFinePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "stampFine")!)
+        maskFinePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "maskFine")!)
         if let p = scene.meshPrefix { mesh = try RoomMesh(device: device, prefix: p) }
         encodeQueue = device.makeCommandQueue()!
         self.scene = scene
@@ -233,6 +238,23 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setBuffers([room.emission, room.albedo, room.sprites], offsets: [0, 0, 0], range: 3..<6)
         enc.setTextures([set.albedo, set.emission], range: 0..<2)
         enc.dispatchThreads(MTLSize(width: n, height: n, depth: n), threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
+        if let src = fineSource, let fine = fineGrid, let mask = fineMask {
+            // The fine grid with each piece moved by as much as its box, then its mask.
+            var k = Int32(src.width / n), count = Int32(scene.boxes.count)
+            var shift = scene.boxes.indices.map { SIMD4<Int32>((scene.boxes[$0].lo &- scene.origins[$0]) &* k, 0) }
+            enc.setComputePipelineState(stampFinePipeline)
+            enc.setBytes(&shift, length: MemoryLayout<SIMD4<Int32>>.stride * max(shift.count, 1), index: 0)
+            enc.setBytes(&count, length: 4, index: 1)
+            enc.setTextures([src, fine], range: 0..<2)
+            enc.dispatchThreads(MTLSize(width: fine.width, height: fine.width, depth: fine.width),
+                                threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 4))
+            enc.setComputePipelineState(maskFinePipeline)
+            var b = Int32(fine.width / mask.width)
+            enc.setBytes(&b, length: 4, index: 0)
+            enc.setTextures([fine, mask], range: 0..<2)
+            enc.dispatchThreads(MTLSize(width: mask.width, height: mask.width, depth: mask.width),
+                                threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
+        }
         enc.endEncoding()
         if useEncoder { encoder!.encode(to: cb, into: set.features) }
         // MPSGraph spreads its work over command buffers of its own, so their GPU timestamps miss most of it.
@@ -355,21 +377,28 @@ final class Renderer: NSObject, MTKViewDelegate {
                            bytesPerRow: n, bytesPerImage: n * n)
     }
 
-    /// The fine grid from export.py fine: one byte per fine voxel, x fastest, nonzero where opaque.
+    /// The fine grid from living_room.py --fine: one byte per fine voxel, x fastest. Call before upload.
     func loadFine(path: String) throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         let nf = Int(round(pow(Double(data.count), 1.0 / 3)))
-        let d = MTLTextureDescriptor()
-        d.textureType = .type3D
-        d.pixelFormat = .r8Uint
-        d.width = nf; d.height = nf; d.depth = nf
-        d.usage = [.shaderRead]
-        let t = device.makeTexture(descriptor: d)!
+        precondition(nf * nf * nf == data.count && nf % scene.n == 0, "the fine grid must be a cube, a multiple of the room's size")
+        func grid(_ m: Int) -> MTLTexture {
+            let d = MTLTextureDescriptor()
+            d.textureType = .type3D
+            d.pixelFormat = .r8Uint
+            d.width = m; d.height = m; d.depth = m
+            d.usage = [.shaderRead, .shaderWrite]
+            return device.makeTexture(descriptor: d)!
+        }
+        let t = grid(nf)
         data.withUnsafeBytes {
             t.replace(region: MTLRegionMake3D(0, 0, 0, nf, nf, nf), mipmapLevel: 0, slice: 0, withBytes: $0.baseAddress!,
                       bytesPerRow: nf, bytesPerImage: nf * nf)
         }
-        fineGrid = t
+        // The stamped grid packs 2 x 2 x 2 fine voxels per byte. The mask's blocks are 4 fine voxels each way: at
+        // 512^3 that measured faster than 8, one voxel of the room, or 2.
+        precondition(nf % 4 == 0)
+        (fineSource, fineGrid, fineMask) = (t, grid(nf / 2), grid(nf / 4))
     }
 
     func featureSizes(_ n: Int) -> [Int] { weights?.featureSizes(n) ?? (0..<16).map { n >> ($0 / 4) } }
@@ -439,8 +468,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         u.rays = Int32(rays); u.directRays = Int32(directRays); u.faces = Int32(faceCount)
         u.contact = contact ? 1 : 0
-        let moved = zip(scene.boxes, scene.origins).contains { $0.lo != $1 }
-        if let f = fineGrid, !moved { u.fine = Int32(f.width / scene.n) }
+        if let f = fineSource { u.fine = Int32(f.width / scene.n) }
         if let mesh {
             encodeMesh(mesh, cb, pass: pass, size: size, u: &u, lit: lit)
             return
@@ -514,7 +542,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             t.setComputePipelineState(tracePipeline)
             t.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
             t.setBuffer(facesBuffer ?? device.makeBuffer(length: 36), offset: 0, index: 1)
-            t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask ?? albedo, nearTex, directTex, fineGrid ?? albedo], range: 0..<8)
+            t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask ?? albedo, nearTex, directTex, fineGrid ?? albedo, fineMask ?? albedo], range: 0..<9)
             t.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
             if denoise {
                 t.setComputePipelineState(denoisePipeline)

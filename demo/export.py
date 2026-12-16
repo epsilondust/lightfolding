@@ -10,8 +10,6 @@
         normals (--dump-normals), it blends the decoder over the axis normals, as the app's decodeBlend does.
         A far-field model also takes the app's traced parts, near.bin and direct.bin (--dump-near, --dump-direct),
         after the normals for meshes, and adds the model's two fields to them as the app does. Its rays are the app's own.
-    uv run python demo/export.py fine out/living_room_64/occupancy_512.npz out/demo/living_room_fine.bin
-        writes occupancy.py's fine grid as one byte per fine voxel, x fastest, for the app's contact rays (--fine)
     uv run python demo/export.py near out/demo/scene.bin out/demo/hits.bin normals.bin near.bin direct.bin
         traces the near field and the small lights' light in PyTorch, as the teacher does, from the points the app
         traced from, and compares with the app's. The two draw different random rays, so give the app many.
@@ -93,11 +91,6 @@ def near_check():
 
 
 def main():
-    if sys.argv[1] == "fine":
-        code = np.load(sys.argv[2])["code"]  # [x, y, z]; nonzero is opaque
-        np.ascontiguousarray((code > 0).astype(np.uint8).transpose(2, 1, 0)).tofile(sys.argv[3])
-        print(f"wrote {sys.argv[3]}, {code.shape[0]}^3")
-        return
     if sys.argv[1] == "near":
         near_check()
         return
