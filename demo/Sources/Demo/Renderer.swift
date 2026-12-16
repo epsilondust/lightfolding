@@ -31,7 +31,8 @@ struct Uniforms {
     var up: SIMD3<Float>, scale: Float
     var mode: Int32 = 0, lit: Int32 = 0
     var mlp: (Int32, Int32, Int32, Int32, Int32, Int32) = (0, 0, 0, 0, 0, 0)
-    var perChannel: Int32 = 0, pad: (Int32, Int32, Int32) = (0, 0, 0)
+    var perChannel: Int32 = 0, far: Int32 = 0, inputs: Int32 = 70, rays: Int32 = 16
+    var directRays: Int32 = 4, faces: Int32 = 0, seed: Int32 = 0, pad: Int32 = 0
     var sel = SIMD4<Float>(0, 1, 0, 0)  // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
     init(_ c: Camera, n: Int, aspect: Float, scale: Float) {
         let (f, r, u) = c.basis
@@ -50,6 +51,11 @@ struct Weights {
     /// "joint" for train_decoder.Decoder, "perchannel" for PerChannel. Files from before the per-channel model are joint.
     let arch: String
     let channelStart: Int
+    /// "full" for a model that gives all the irradiance, "far" for one trained with --target far, whose
+    /// lighting the app completes by tracing. Files from before the far-field target are full.
+    let target: String
+    /// The MLP's inputs: with the 3 offset inputs of older checkpoints, or without them.
+    var inputs: Int { shapes["mlp.0.weight"]![1] }
 
     init(device: MTLDevice, prefix: String) throws {
         let meta = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: prefix + ".json"))) as! [String: Any]
@@ -59,6 +65,7 @@ struct Weights {
         level0 = meta["level0"] as! String
         arch = meta["arch"] as? String ?? "joint"
         channelStart = meta["channel_start"] as? Int ?? 1
+        target = meta["target"] as? String ?? "full"
         // The shaders bind 16 feature textures. Starting the channel trunk at level 2 fills exactly 16: two each
         // for the shared levels 0 and 1, and two per channel for levels 2 and 3.
         // shortcut: per-channel models with channel start 2 only. Another start needs a different texture layout.
@@ -117,6 +124,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     let depthState: MTLDepthStencilState
     let decodePipeline: MTLComputePipelineState
     let decodePerChannelPipeline: MTLComputePipelineState
+    let tracePipeline: MTLComputePipelineState
+    /// A far-field model's traced parts, at the size of the last frame: the near-field rays' hits' emission and
+    /// the share of rays that got out, then the small lights' light.
+    var nearTex: MTLTexture?, directTex: MTLTexture?
+    /// The small lights, for a far-field model: their faces (center, normal, radiance), and a mask of their voxels.
+    var facesBuffer: MTLBuffer?, faceCount = 0
+    var smallMask: MTLTexture?
+    /// Near-field and shadow rays per pixel for a far-field model. --rays and --direct-rays set them.
+    var rays = 16, directRays = 4
     var irradiance: MTLTexture?  // decodePixels' output, at the size of the last frame
     lazy var packedMLP: (weights: MTLBuffer, biases: MTLBuffer)? = weights.map(packMLP)
     var gbuffer: [MTLTexture] = []  // point, normal and albedo, then depth, at the size of the last frame
@@ -152,6 +168,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         depthState = device.makeDepthStencilState(descriptor: ds)!
         decodePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "decodePixels")!)
         decodePerChannelPipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "decodePixelsPerChannel")!)
+        tracePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "traceNear")!)
         if let p = scene.meshPrefix { mesh = try RoomMesh(device: device, prefix: p) }
         encodeQueue = device.makeCommandQueue()!
         self.scene = scene
@@ -179,6 +196,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // The back set's feature textures were made before the weights loaded, at the joint network's sizes.
         if back!.features.map(\.width) != featureSizes(n) { back!.features = makeFeatures(n) }
         let set = back!
+        if weights?.target == "far" { findSmallLights() }
         let useEncoder = weights != nil && !featuresFromFile
         if useEncoder && encoder?.n != n { encoder = try! Encoder(device: device, weights: weights!, n: n) }
         if roomBuffers == nil { makeRoomBuffers() }
@@ -273,6 +291,57 @@ final class Renderer: NSObject, MTKViewDelegate {
         return Volume(albedo: grid(), emission: grid(), features: makeFeatures(n))
     }
 
+    /// reference.small_lights on the CPU, for a far-field model, whose lighting samples them directly:
+    /// groups of touching emissive voxels, 26-connected, whose bounding box's longest side is at most 3n/32 voxels.
+    /// Their faces that border an empty voxel go to facesBuffer, and their voxels to smallMask.
+    func findSmallLights() {
+        let n = scene.n, (emission, albedo) = scene.voxelize()
+        let lit = emission.map { $0.x + $0.y + $0.z > 0 }
+        var group = [Int](repeating: -1, count: n * n * n)
+        var faces: [Float] = [], mask = [UInt8](repeating: 0, count: n * n * n)
+        let index = { (v: SIMD3<Int>) in (v.z * n + v.y) * n + v.x }
+        for start in 0..<lit.count where lit[start] && group[start] < 0 {
+            // Flood the group from start, keeping its voxels and its bounding box.
+            var stack = [start], members: [SIMD3<Int>] = []
+            group[start] = start
+            var lo = SIMD3(repeating: n), hi = SIMD3(repeating: -1)
+            while let i = stack.popLast() {
+                let v = SIMD3(i % n, (i / n) % n, i / (n * n))
+                members.append(v)
+                lo = pointwiseMin(lo, v); hi = pointwiseMax(hi, v)
+                for dz in -1...1 { for dy in -1...1 { for dx in -1...1 {
+                    let w = v &+ SIMD3(dx, dy, dz)
+                    guard all(w .>= 0), all(w .< n) else { continue }
+                    let j = index(w)
+                    if lit[j] && group[j] < 0 { group[j] = start; stack.append(j) }
+                } } }
+            }
+            guard (hi &- lo &+ 1).max() <= 3 * n / 32 else { continue }
+            for v in members {
+                let e = emission[index(v)]
+                mask[index(v)] = 255
+                for axis in 0..<3 { for sign in [1, -1] {
+                    var d = SIMD3<Int>.zero
+                    d[axis] = sign
+                    let w = v &+ d
+                    guard all(w .>= 0), all(w .< n), albedo[index(w)].w == 0 else { continue }
+                    let c = SIMD3<Float>(v) + 0.5 + 0.5 * SIMD3<Float>(d)
+                    faces += [c.x, c.y, c.z, Float(d.x), Float(d.y), Float(d.z), e.x, e.y, e.z]
+                } }
+            }
+        }
+        faceCount = faces.count / 9
+        facesBuffer = faces.isEmpty ? device.makeBuffer(length: 36) : device.makeBuffer(bytes: faces, length: faces.count * 4)
+        let d = MTLTextureDescriptor()
+        d.textureType = .type3D
+        d.pixelFormat = .r8Unorm
+        d.width = n; d.height = n; d.depth = n
+        d.usage = [.shaderRead]
+        smallMask = device.makeTexture(descriptor: d)!
+        smallMask!.replace(region: MTLRegionMake3D(0, 0, 0, n, n, n), mipmapLevel: 0, slice: 0, withBytes: mask,
+                           bytesPerRow: n, bytesPerImage: n * n)
+    }
+
     func featureSizes(_ n: Int) -> [Int] { weights?.featureSizes(n) ?? (0..<16).map { n >> ($0 / 4) } }
 
     func makeFeatures(_ n: Int) -> [MTLTexture] {
@@ -332,7 +401,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.sel.y = exposure
         let lit = weights != nil && features.count == 16
         u.lit = lit ? 1 : 0
-        if let w = weights { u.mlp = w.mlpOffsets; u.perChannel = w.arch == "perchannel" ? 1 : 0 }
+        if let w = weights {
+            u.mlp = w.mlpOffsets
+            u.perChannel = w.arch == "perchannel" ? 1 : 0
+            u.far = w.target == "far" ? 1 : 0
+            u.inputs = Int32(w.inputs)
+        }
+        u.rays = Int32(rays); u.directRays = Int32(directRays); u.faces = Int32(faceCount)
         if let mesh {
             encodeMesh(mesh, cb, pass: pass, size: size, u: &u, lit: lit)
             return
@@ -341,7 +416,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setRenderPipelineState(mode == 0 && pass.colorAttachments[0].texture?.pixelFormat != .rgba32Float ? pipeline : floatPipeline)
         enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
         enc.setFragmentBuffer(weights?.buffer ?? device.makeBuffer(length: 16), offset: 0, index: 1)
+        enc.setFragmentBuffer(facesBuffer ?? device.makeBuffer(length: 36), offset: 0, index: 2)
         if lit { enc.setFragmentTextures(features, range: 2..<18) }
+        enc.setFragmentTexture(smallMask ?? albedo, index: 18)
         enc.setFragmentTexture(albedo, index: 0)
         enc.setFragmentTexture(emission, index: 1)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -362,6 +439,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             d.usage = [.shaderRead, .shaderWrite]
             d.storageMode = .private
             irradiance = device.makeTexture(descriptor: d)!
+            nearTex = device.makeTexture(descriptor: d)!
+            directTex = device.makeTexture(descriptor: d)!
         }
         let gp = MTLRenderPassDescriptor()
         for i in 0..<3 {
@@ -394,6 +473,16 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.drawPrimitives(type: .triangle, vertexStart: d.first, vertexCount: d.count)
         }
         enc.endEncoding()
+        if lit && u.far == 1 {
+            // A far-field model's traced parts first, one thread per pixel.
+            let t = cb.makeComputeCommandEncoder()!
+            t.setComputePipelineState(tracePipeline)
+            t.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+            t.setBuffer(facesBuffer, offset: 0, index: 1)
+            t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask, nearTex, directTex], range: 0..<7)
+            t.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+            t.endEncoding()
+        }
         if lit {
             // The decoder for every pixel, one SIMD group per 8 x 4 tile.
             let c = cb.makeComputeCommandEncoder()!
@@ -404,6 +493,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             c.setTextures([gbuffer[0], gbuffer[1]], range: 0..<2)
             c.setTextures(features, range: 2..<18)
             c.setTexture(irradiance, index: 18)
+            c.setTextures([nearTex, directTex, albedo], range: 19..<22)
             c.dispatchThreadgroups(MTLSize(width: (w + 7) / 8, height: (h + 3) / 4, depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
             c.endEncoding()
@@ -415,6 +505,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         shade.setFragmentTexture(gbuffer[1], index: 1)
         shade.setFragmentTexture(gbuffer[2], index: 18)
         shade.setFragmentTexture(irradiance, index: 19)
+        shade.setFragmentTextures([nearTex, directTex], range: 20..<22)
         shade.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         shade.endEncoding()
     }

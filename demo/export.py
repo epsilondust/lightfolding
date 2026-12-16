@@ -8,6 +8,11 @@
     uv run python demo/export.py check out/decoder/model_wide.pt (or model_perchannel.pt) out/demo/scene.bin out/demo/hits.bin out/demo/E.bin [normals.bin]
         decodes the app's hit points in PyTorch and compares with the app's own irradiance. With the app's mesh
         normals (--dump-normals), it blends the decoder over the axis normals, as the app's decodeBlend does.
+        A far-field model also takes the app's traced parts, near.bin and direct.bin (--dump-near, --dump-direct),
+        after the normals for meshes, and adds the model's two fields to them as the app does. Its rays are the app's own.
+    uv run python demo/export.py near out/demo/scene.bin out/demo/hits.bin normals.bin near.bin direct.bin
+        traces the near field and the small lights' light in PyTorch, as the teacher does, from the points the app
+        traced from, and compares with the app's. The two draw different random rays, so give the app many.
 
 The app's grids are float32 RGBA with x fastest, then y, then z. PyTorch's are indexed [x, y, z, channel].
 """
@@ -32,7 +37,63 @@ def load_scene(path):
     return {"emission": t(e[..., :3]), "albedo": t(a[..., :3]), "sigma": t(np.repeat(a[..., 3:] * SOLID, 3, -1))}
 
 
+def snap(p, n, scene):
+    """The app's snapToFace: each point moves along its normal's main axis onto the face between the last solid
+    voxel and the first empty one above it. Returns the points and their faces' normals."""
+    solid = (scene["sigma"] >= SOLID).all(-1)
+    N = solid.shape[0]
+    a = n.abs().argmax(1)
+    e = torch.nn.functional.one_hot(a, 3).float() * torch.where(n.gather(1, a[:, None]) >= 0, 1.0, -1.0)
+    def sol(q):
+        v = q.floor().long()
+        inside = ((v >= 0) & (v < N)).all(-1)
+        v = v.clamp(0, N - 1)
+        return inside & solid[v[:, 0], v[:, 1], v[:, 2]]
+    q = p.clone()
+    for _ in range(3):
+        m = sol(q)
+        q[m] += e[m]
+    for _ in range(2):
+        m = ~sol(q - e)
+        q[m] -= e[m]
+    qa = q.gather(1, a[:, None])[:, 0]
+    q.scatter_(1, a[:, None], torch.where(e.sum(-1) > 0, qa.floor(), qa.floor() + 1)[:, None])
+    return q, e
+
+
+def read(path, rows=None):
+    x = torch.from_numpy(np.fromfile(path, np.float32).reshape(-1, 4)).to(D.DEV)
+    return x if rows is None else x[rows]
+
+
+def near_check():
+    """The app's traced parts against the teacher's, from the same points: see the module docstring."""
+    import reference as R
+    scene = load_scene(sys.argv[2])
+    hits = read(sys.argv[3])
+    ok = hits[:, 3] >= 0
+    nr = torch.nn.functional.normalize(read(sys.argv[4], ok)[:, :3], dim=-1)
+    q, _ = snap(hits[ok, :3], nr, scene)
+    app_near, app_direct = read(sys.argv[5], ok), read(sys.argv[6], ok)[:, :3]
+    split = R.small_lights(scene)
+    solid, cos = D.weights()
+    L0, b = R.teacher_grid(scene, solid, cos, split)
+    near = R.teacher_near(scene, L0, b, split)
+    with torch.no_grad():
+        # 1024 near-field rays per point, and with them 256 shadow rays to the small lights.
+        _, _, parts = near.irradiance(q, nr, 1024, 1e-3, 1, parts=True)
+    print(f"{ok.sum().item()} pixels, {len(split[1][0])} small-light faces")
+    for name, a, t in (("near-field hits' emission", app_near[:, :3], parts["emit"]), ("small lights' light", app_direct, parts["direct"])):
+        print(f"  {name}: app against PyTorch, rel L1 {D.rel_l1(a, t).item():.4f}, brightness {(a.sum() / t.sum().clamp(min=1e-12)).item():.4f}")
+    V = parts["V"]
+    print(f"  share of rays that get out: app mean {app_near[:, 3].mean().item():.4f}, PyTorch {V.mean().item():.4f}, "
+          f"mean absolute difference {(app_near[:, 3] - V).abs().mean().item():.4f}")
+
+
 def main():
+    if sys.argv[1] == "near":
+        near_check()
+        return
     cmd, ck = sys.argv[1], sys.argv[2]
     model = D.load(ck.removeprefix("out/decoder/model").removesuffix(".pt"))
     if cmd == "weights":
@@ -45,7 +106,7 @@ def main():
         np.concatenate(out).tofile(sys.argv[3] + ".bin")
         # The app reads arch to pick its encoder graph and decoder kernel. Old files without it are joint.
         arch = "perchannel" if isinstance(model, D.PerChannel) else "joint"
-        meta = {"arch": arch, "level0": model.level0, "feat": getattr(model, "fc", D.FEAT), "levels": D.LEVELS, "tensors": layout}
+        meta = {"arch": arch, "target": model.target, "level0": model.level0, "feat": getattr(model, "fc", D.FEAT), "levels": D.LEVELS, "tensors": layout}
         if arch == "perchannel":
             meta["channel_start"] = model.first
         json.dump(meta, open(sys.argv[3] + ".json", "w"), indent=1)
@@ -67,7 +128,16 @@ def main():
     E_app = torch.from_numpy(np.fromfile(sys.argv[5], np.float32).reshape(-1, 4)[:, :3]).to(D.DEV)
     ok = hits[:, 3] >= 0
     with torch.no_grad():
-        if len(sys.argv) > 6:
+        if model.target == "far":
+            # The app runs a far-field model once per pixel, at the point snapped onto its face, with that face's
+            # normal, and composes the result with its own traced parts.
+            # Mesh pixels come with the normals file, voxel pixels with their normal's index in the hits file.
+            mesh = len(sys.argv) == 9
+            nrm = torch.nn.functional.normalize(read(sys.argv[6], ok)[:, :3], dim=-1) if mesh else D.NORMALS.to(D.DEV)[hits[ok, 3].long()]
+            q, e = snap(hits[ok, :3], nrm, scene)
+            nf, direct = read(sys.argv[6 + mesh], ok), read(sys.argv[7 + mesh], ok)[:, :3]
+            E = D.compose(model.decode(feats, q, e, scale), dict(emit=nf[:, :3], V=nf[:, 3], direct=direct))
+        elif len(sys.argv) > 6:
             # Mesh pixels: hits hold the point and 1, and the normals file holds any unit normal.
             nrm = torch.from_numpy(np.fromfile(sys.argv[6], np.float32).reshape(-1, 4)[:, :3]).to(D.DEV)[ok]
             o, E = hits[ok, :3], 0

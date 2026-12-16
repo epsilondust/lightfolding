@@ -108,8 +108,8 @@ def voxel_offset(n):
     """The MLP's offset-inside-the-voxel input, held constant: 0.5 along the face, 0 along the normal, where face points sit.
     The true offset, o - o.floor(), jumps from 1 to 0 at every voxel boundary. The MLP learned it as a ramp inside each
     voxel, which drew a faint square grid on flat walls, one voxel apart. Holding it constant left held-out rel L1 the same,
-    0.2440 against 0.2439 for model_wide.pt. shortcut: the 3 inputs are still there for old checkpoints; drop them
-    at the next retrain, see notes/step4-per-pixel-decoder.md."""
+    0.2440 against 0.2439 for model_wide.pt. Models trained since leave the 3 inputs out (offset=False).
+    Older checkpoints still have them, and get this constant."""
     return 0.5 * (1 - n.abs())
 
 
@@ -123,8 +123,11 @@ def run_mlp(mlp, x, rows=32768):
 class Decoder(nn.Module):
     """The encoder writes feature volumes once per scene. decode reads them per point."""
 
-    def __init__(self, C=32, H=64, level0="full"):
+    def __init__(self, C=32, H=64, level0="full", out=3, offset=False):
         super().__init__()
+        # out is 3 for irradiance, or 6 for the far-field target's two fields; see compose.
+        # offset keeps the 3 offset-in-voxel inputs of older checkpoints; see voxel_offset.
+        self.target, self.offset = "full" if out == 3 else "far", offset
         # Rung 3's layout: a stem, two residual blocks shared by every level, and a strided downsample.
         # The input adds albedo, since the light after the bounce depends on it.
         # level0 picks a cheaper level 0, where the full-resolution blocks cost most of the training step:
@@ -135,7 +138,7 @@ class Decoder(nn.Module):
         self.down = nn.Conv3d(C, C, 2, stride=2)
         self.head = nn.Conv3d(C, FEAT, 1)
         # Two hidden layers, small enough to unroll in a fragment shader.
-        self.mlp = nn.Sequential(nn.Linear(LEVELS * FEAT + 6, H), nn.ReLU(), nn.Linear(H, H), nn.ReLU(), nn.Linear(H, 3))
+        self.mlp = nn.Sequential(nn.Linear(LEVELS * FEAT + 3 + 3 * offset, H), nn.ReLU(), nn.Linear(H, H), nn.ReLU(), nn.Linear(H, out))
 
     def encode(self, scene, scale):
         x = torch.cat([scene["emission"] / scale, scene["sigma"] / SOLID, scene["albedo"]], -1).permute(3, 0, 1, 2)[None]
@@ -157,7 +160,7 @@ class Decoder(nn.Module):
     def decode(self, feats, o, n, scale):
         g = (o / (feats[0].shape[-1]) * 2 - 1).flip(-1).reshape(1, -1, 1, 1, 3)
         f = [F.grid_sample(v, g, align_corners=False, padding_mode="border").reshape(FEAT, -1).T for v in feats]
-        return scale * F.softplus(run_mlp(self.mlp, torch.cat(f + [n, voxel_offset(n)], -1)))
+        return scale * F.softplus(run_mlp(self.mlp, torch.cat(f + [n] + [voxel_offset(n)] * self.offset, -1)))
 
     def flops(self):
         """Multiply-adds times 2 per point in the MLP, plus 8 corner weights times the features for trilinear reads."""
@@ -189,8 +192,10 @@ class PerChannel(nn.Module):
 
     INIT_OUT = 0.05  # median over 12 recolored training rooms of mean irradiance over scale: 0.044
 
-    def __init__(self, C=16, D=16, FC=8, H=40, level0="full", first=1):
+    def __init__(self, C=16, D=16, FC=8, H=40, level0="full", first=1, out=1, offset=False):
         super().__init__()
+        # out is 1 per channel for irradiance, or 2 for the far-field target's two fields. offset as in Decoder.
+        self.target, self.offset, self.out = "full" if out == 1 else "far", offset, out
         self.level0, self.nb0, self.fc, self.first = level0, {"full": 2, "one": 1, "none": 0}[level0], FC, first
         self.dstem = nn.Conv3d(1, D, 3, padding=1)
         self.dconvs = nn.ModuleList(nn.Conv3d(D, D, 3, padding=1) for _ in range(4))
@@ -201,7 +206,7 @@ class PerChannel(nn.Module):
         self.down = nn.Conv3d(C, C, 2, stride=2)
         self.guide = nn.Conv3d(D, C, 1)
         self.head = nn.Conv3d(C + D, FC, 1)
-        self.mlp = nn.Sequential(nn.Linear(LEVELS * FC + 6, H), nn.ReLU(), nn.Linear(H, H), nn.ReLU(), nn.Linear(H, 1))
+        self.mlp = nn.Sequential(nn.Linear(LEVELS * FC + 3 + 3 * offset, H), nn.ReLU(), nn.Linear(H, H), nn.ReLU(), nn.Linear(H, out))
         nn.init.constant_(self.mlp[-1].bias, math.log(math.expm1(self.INIT_OUT)))
 
     def trunk(self, h, convs, i):
@@ -235,8 +240,10 @@ class PerChannel(nn.Module):
     def decode(self, feats, o, n, scale):
         g = (o / (feats[0].shape[-1]) * 2 - 1).flip(-1).reshape(1, -1, 1, 1, 3).expand(3, -1, -1, -1, -1)
         f = [F.grid_sample(v, g, align_corners=False, padding_mode="border").reshape(3, self.fc, -1).transpose(1, 2) for v in feats]
-        x = torch.cat(f + [torch.cat([n, voxel_offset(n)], -1).expand(3, -1, -1)], -1)
-        return scale * F.softplus(run_mlp(self.mlp, x).reshape(3, -1).T)
+        x = torch.cat(f + [torch.cat([n] + [voxel_offset(n)] * self.offset, -1).expand(3, -1, -1)], -1)
+        # (channels, points, out) to (points, out * channels): the fields one after another, each in r, g, b.
+        y = run_mlp(self.mlp, x).reshape(3, -1, self.out).permute(1, 2, 0).reshape(len(o), -1)
+        return scale * F.softplus(y)
 
     def flops(self):
         """As Decoder.flops, for all three channels."""
@@ -261,6 +268,29 @@ def rel_l2(a, y, scale):
     The prediction is held fixed in the denominator: dividing by the noisy target would bring the bias back.
     The floor keeps dark points from dominating. It scales with the room's light, so the loss doesn't depend on its strength."""
     return ((a - y) / (a.detach() + L2_FLOOR * scale)).pow(2).mean()
+
+
+def compose(p, q):
+    """Irradiance from a far-field model's output p (points, 6) and the traced parts q of NearField.irradiance.
+    The model gives two mean radiances, as irradiance: F over the near-field rays that get out, and B over the
+    rays that hit. The traced share V of rays that get out weighs them, so contact shadows come from the rays,
+    not from the model's smooth features. The hits' own emission and the small lights are traced too.
+    The teacher's far part is V F and its bounce part (1 - V) B, so the model learns far / V and bounce / (1 - V)."""
+    V = q["V"][:, None]
+    return q["emit"] + q["direct"] + V * p[:, :3] + (1 - V) * p[:, 3:]
+
+
+def predict(model, feats, near, o, n, scale, K=K_EVAL, seed=2):
+    """The model's irradiance at points. A far-field model's traced parts come from near with their own rays,
+    seed 2, as the app traces its own, so they don't share the target's rays."""
+    p = model.decode(feats, o, n, scale)
+    return p if model.target == "full" else compose(p, near.irradiance(o, n, K, 1e-3, seed, parts=True)[2])
+
+
+def far_loss(name, p, q, scale):
+    """The far-field target's loss: each of the model's fields, weighted by its share of rays, against its part."""
+    V = q["V"][:, None]
+    return loss_fn(name, V * p[:, :3], q["far"], scale) + loss_fn(name, (1 - V) * p[:, 3:], q["bounce"], scale)
 
 
 def train_seeds():
@@ -370,14 +400,15 @@ class Pool:
         print(f"pool of {size} rooms traced in {time.time() - t0:.1f} s, "
               f"{sum(len(r.strength) for r in self.rooms) / size:.1f} lights per room", flush=True)
 
-    def sample(self, step, P, rays, g, rng):
+    def sample(self, step, P, rays, g, rng, parts=False):
         if step and step % self.refresh == 0:
             self.rooms[self.next] = LightRoom(next(self.scenes), self.solid, self.cos)
             self.next = (self.next + 1) % len(self.rooms)
         room = self.rooms[int(rng.integers(len(self.rooms)))]
         scene, scale, near = room.lit(recolor(rng, len(room.strength)))
         o, n = sample_faces(room.faces, P, g)
-        y = near.irradiance(o, n, rays, 1e-3, step)[0]
+        # The far-field target takes E's parts, which no symmetry changes, so they carry over as the irradiance does.
+        y = near.irradiance(o, n, rays, 1e-3, step, parts=True)[2] if parts else near.irradiance(o, n, rays, 1e-3, step)[0]
         scene, o, n = transform(int(rng.integers(self.symmetries)), scene, o, n)
         return scene, scale, o, n, y
 
@@ -403,14 +434,15 @@ def train_loop(model, pool, minutes, P, rays=K_TRAIN, loss_name="l2", tiers=None
         # Wait for the queued training steps first, so their GPU time isn't counted as target time.
         sync()
         td = time.time()
-        scene, scale, o, n, y = pool.sample(step, P, rays, g, rng)
+        far = model.target == "far"
+        scene, scale, o, n, y = pool.sample(step, P, rays, g, rng, far)
         sync()
         t_data += time.time() - td
         step += 1
         for grp in opt.param_groups:
             grp["lr"] = 5e-4 * min(f / 0.05, 0.5 * (1 + math.cos(math.pi * f)))
         p = model.decode(model.encode(scene, scale), o, n, scale)
-        loss = loss_fn(loss_name, p, y, scale)
+        loss = far_loss(loss_name, p, y, scale) if far else loss_fn(loss_name, p, y, scale)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -462,7 +494,7 @@ def irradiance_error(model, rooms, P=16384):
     for room in rooms:
         o, n = sample_faces(room.faces, P, g)
         y = room.target(o, n, K_EVAL, seed=1)
-        p = model.decode(model.encode(room.scene, room.scale), o, n, room.scale)
+        p = predict(model, model.encode(room.scene, room.scale), room.near, o, n, room.scale)
         e += (p - y).abs().sum().item()
         t += y.sum().item()
         rows.append((room, o, n, y, p))
@@ -530,7 +562,7 @@ def picture(model, scene, room, path):
     # The decoder needs no near-field rays and no denoiser: it gives each hit point's irradiance directly.
     hit, hit_idx, _, normal, L_cam, T_cam, pos = camera_hits(dict(scene, emission=scene["emission"] + room.b))
     E = torch.zeros(len(hit), 3, device=DEV)
-    E[hit] = model.decode(model.encode(scene, room.scale), pos[hit], NORMALS.to(DEV)[normal[hit]], room.scale)
+    E[hit] = predict(model, model.encode(scene, room.scale), room.near, pos[hit], NORMALS.to(DEV)[normal[hit]], room.scale)
     dec = L_cam + T_cam * shade(scene, hit, hit_idx, E)[0]
     scale, res = torch.quantile(cas[d].max(-1).values, 0.99), math.isqrt(len(cas))
     tiles = [tonemap(x, scale, res) for x in (cas, dec, 4 * (dec - cas).abs())]
@@ -633,12 +665,41 @@ def check_swap(P=8192):
 
 
 @torch.no_grad()
+@torch.no_grad()
+def check_parts(P=16384):
+    """The far-field target's split of the teacher, on the living room, with no training.
+    Same rays: emit + bounce + far + direct must be the full teacher, to float rounding.
+    Two implementations: the Metal kernel's parts against the plain PyTorch path's, which draw different rays.
+    A perfect far-field model: the teacher's own fields F = far / V and B = bounce / (1 - V) from 1024 rays,
+    composed with traced parts from 16 other rays, as the app would, against the full teacher from 1024 rays."""
+    solid, cos = weights()
+    room = Room(load_npz("explainer/scenes/living_room_64.npz", DEV), solid, cos)
+    o, n = sample_faces(room.faces, P, torch.Generator(device=DEV).manual_seed(0))
+    E, _, q = room.near.irradiance(o, n, 1024, 1e-3, 1, parts=True)
+    total = q["emit"] + q["bounce"] + q["far"] + q["direct"]
+    print(f"split, living room: parts against the full teacher, same rays, rel L1 {rel_l1(total, E).item():.1e}")
+    print("  mean irradiance: " + ", ".join(f"{k} {q[k].mean().item():.4f}" for k in ("emit", "bounce", "far", "direct"))
+          + f", share of rays out {q['V'].mean().item():.3f}")
+    reference.NEAR_FUSED = False
+    _, _, t = room.near.irradiance(o, n, 1024, 1e-3, 2, parts=True)
+    reference.NEAR_FUSED = True
+    print("  Metal kernel against PyTorch path, 1024 rays each: " + ", ".join(
+        f"{k} rel L1 {rel_l1(q[k], t[k]).item():.4f}" for k in ("emit", "bounce", "far")) +
+        f", share out mean difference {(q['V'] - t['V']).abs().mean().item():.4f}")
+    V = q["V"][:, None]
+    p = torch.cat([q["far"] / V.clamp(min=1e-6), q["bounce"] / (1 - V).clamp(min=1e-6)], -1)
+    E16, _, q16 = room.near.irradiance(o, n, 16, 1e-3, 3, parts=True)
+    print(f"  a perfect far-field model with 16 traced rays: rel L1 {rel_l1(compose(p, q16), E).item():.4f} against the "
+          f"full teacher; the full teacher from 16 rays scores {rel_l1(E16, E).item():.4f}")
+
+
 def check(P=16384):
     """Self-checks of the pool's two shortcuts and of PerChannel's channel swaps, with no training.
     Linearity: a room traced once per light and recolored must match a full trace of the recolored room.
     Symmetry: a rotated room's target, carried over by transform, must match a fresh trace of the rotated room,
     up to ray noise and the direction grid's slight asymmetry."""
     check_swap()
+    check_parts()
     solid, cos = weights()
     g = torch.Generator(device=DEV).manual_seed(1)
     seed = next(s for s in range(100) if len(mix(s, "wide")[1]["lights"]) >= 4)
@@ -693,13 +754,18 @@ def overfit(steps, loss_name, arch="joint", level0="full", channel_start=1):
           f"noise floor (a second target) {rel_l1(y2, y):.4f}, chroma {chroma(p):.3f} against the target's {chroma(y):.3f}")
 
 
-def build(arch, level0, channel_start=1):
-    return Decoder(level0=level0) if arch == "joint" else PerChannel(level0=level0, first=channel_start)
+def build(arch, level0, channel_start=1, target="full", offset=False):
+    out = (3 if target == "full" else 6) if arch == "joint" else (1 if target == "full" else 2)
+    if arch == "joint":
+        return Decoder(level0=level0, out=out, offset=offset)
+    return PerChannel(level0=level0, first=channel_start, out=out, offset=offset)
 
 
 def load(tag):
     ck = torch.load(f"out/decoder/model{tag}.pt")
-    model = build(ck.get("arch", "joint"), ck.get("level0", "full"), ck.get("channel_start", 1)).to(DEV)
+    # Checkpoints from before the offset inputs were dropped have no offset key, and still have them.
+    model = build(ck.get("arch", "joint"), ck.get("level0", "full"), ck.get("channel_start", 1),
+                  ck.get("target", "full"), ck.get("offset", True)).to(DEV)
     model.load_state_dict(ck["state"])
     return model.eval()
 
@@ -772,6 +838,9 @@ def main():
     ap.add_argument("--teacher", choices=("direct", "cascade"),
                     help="the target's light: small lights sampled directly (the default), or the cascade alone, as "
                          "checkpoints before it were trained. eval takes it from the checkpoint")
+    ap.add_argument("--target", choices=("full", "far"), default="full",
+                    help="full: the model learns all the irradiance. far: it learns only the smooth parts, the light "
+                         "from beyond the near field and the near hits' bounce, and the app traces the rest; see compose")
     ap.add_argument("--tag", default="")
     ap.add_argument("--rays", type=int, default=K_TRAIN, help="near-field rays per training target, a square")
     ap.add_argument("--loss", choices=("l1", "l2"), default="l2",
@@ -802,7 +871,7 @@ def main():
         return
     if args.cmd == "train":
         solid, cos = weights()
-        model = build(args.arch, args.level0, args.channel_start).to(DEV)
+        model = build(args.arch, args.level0, args.channel_start, args.target).to(DEV)
         tiers = make_tiers(solid, cos)
         pool = Pool(train_scenes(), args.pool, args.refresh, solid, cos, args.symmetries)
         steps, secs, t_data = train_loop(model, pool, args.minutes, args.points, args.rays, args.loss, tier_rooms(tiers), steps=args.steps)
@@ -810,7 +879,7 @@ def main():
         torch.save({"state": model.state_dict(), "steps": steps, "secs": secs, "rays": args.rays, "loss": args.loss,
                     "points": args.points, "level0": args.level0, "pool": args.pool, "refresh": args.refresh,
                     "symmetries": args.symmetries, "chairs": args.chairs, "arch": args.arch,
-                    "channel_start": args.channel_start,
+                    "channel_start": args.channel_start, "target": args.target, "offset": False,
                     "teacher": args.teacher},
                    f"out/decoder/model{args.tag}.pt")
         print(f"trained {steps} steps in {secs:.0f} s, {secs / steps * 1e3:.0f} ms/step, "

@@ -476,6 +476,7 @@ kernel void near_field(device const float* o [[buffer(0)]],
                        device float* var [[buffer(8)]],
                        device const int* ip [[buffer(9)]],
                        device const float* fp [[buffer(10)]],
+                       device float* parts [[buffer(11)]],
                        uint gid [[thread_position_in_grid]]) {
     int n = ip[0], nf = ip[1], k = ip[2], K = ip[3], s = ip[4], R = ip[5];
     float eps = fp[0], len = fp[1];
@@ -489,8 +490,8 @@ kernel void near_field(device const float* o [[buffer(0)]],
     uint st = pcg(gid + pcg(uint(ip[6])));
     // A random turn per point keeps neighboring points' strata from lining up, as in cosine_rays.
     float turn = rand01(st);
-    float3 sum = float3(0.0f);
-    float mean = 0.0f, m2 = 0.0f;
+    float3 sum = float3(0.0f), emit = float3(0.0f), bnc = float3(0.0f);
+    float mean = 0.0f, m2 = 0.0f, escaped = 0.0f;
     for (int j = 0; j < K; j++) {
         // Stratified cosine-distributed direction: points uniform on the disk, lifted onto the hemisphere.
         float u1 = (float(j / s) + rand01(st)) / float(s);
@@ -537,8 +538,12 @@ kernel void near_field(device const float* o [[buffer(0)]],
                 int n3 = n * n * n;
                 acc += wt * float4(bounce[pf], bounce[n3 + pf], bounce[2 * n3 + pf], bounce[3 * n3 + pf]);
             }
-            L = float3(palette[3 * (c - 1)], palette[3 * (c - 1) + 1], palette[3 * (c - 1) + 2]) + acc.xyz / max(acc.w, 1e-6f);
+            float3 pe = float3(palette[3 * (c - 1)], palette[3 * (c - 1) + 1], palette[3 * (c - 1) + 2]);
+            emit += pe;
+            bnc += acc.xyz / max(acc.w, 1e-6f);
+            L = pe + acc.xyz / max(acc.w, 1e-6f);
         } else {
+            escaped += 1.0f;
             // far_light: merged level 0 at the ray's end, trilinear over the valid probes, bilinear over texels.
             float3 x = a + len * d;
             float3 f = clamp(x - 0.5f, 0.0f, float(n - 1));
@@ -592,6 +597,12 @@ kernel void near_field(device const float* o [[buffer(0)]],
     E[3 * gid + 2] = Em.z;
     // The unbiased variance over the K rays, divided by K: the variance of the mean, as the PyTorch path gives.
     var[gid] = K > 1 ? m2 / float(K - 1) / float(K) : 0.0f;
+    // The parts of E, for the far-field target: the hits' own emission, the hits' bounce, both as irradiance,
+    // and the share of rays that got out. E minus the first two is the far field.
+    emit *= M_PI_F / float(K);
+    bnc *= M_PI_F / float(K);
+    for (int c3 = 0; c3 < 3; c3++) { parts[7 * gid + c3] = emit[c3]; parts[7 * gid + 3 + c3] = bnc[c3]; }
+    parts[7 * gid + 6] = escaped / float(K);
 }
 """
 _NEAR_LIB = None
@@ -662,38 +673,51 @@ class NearField:
         s = F.grid_sample(self.bounce, g, align_corners=False, padding_mode="border").reshape(4, -1).T
         return s[:, :3] / s[:, 3:].clamp(min=1e-6)
 
-    def irradiance(self, o, nrm, K, eps, seed=0):
+    def irradiance(self, o, nrm, K, eps, seed=0, parts=False):
         """Irradiance (points, 3) at surface points o with normals nrm, in coarse voxel units.
 
         eps is the start offset along the normal, which keeps a ray from starting inside its own surface.
         Also returns the variance of each point's mean luminance (the mean of r, g, b), from its own rays.
         With direct faces, it adds their light by K / 4 shadow rays, at least 4.
+        With parts, it also returns E's parts from the same rays, as a dict of (points, 3) irradiances:
+        emit, from what the near-field rays hit, by its own emission; bounce, from what they hit, by its bounce;
+        far, from beyond INTERVAL0, by the rays that got out; direct, from the small lights; and V, (points,),
+        the share of rays that got out. E is emit + bounce + far + direct.
         """
         near = self.irradiance_fused if NEAR_FUSED and DEV == "mps" else self.irradiance_torch
-        E, var = near(o, nrm, K, eps, seed)
+        E, var, pt = near(o, nrm, K, eps, seed)
+        Ed = torch.zeros_like(E)
         if self.direct is not None:
             Ed, vd = direct_light(self.code, self.direct, o + eps * nrm, nrm, self.n, max(4, K // 4), seed + 7919)
-            E, var = E + Ed, var + vd
-        return E, var
+            var = var + vd
+        if not parts:
+            return E + Ed, var
+        p = dict(emit=pt[:, :3], bounce=pt[:, 3:6], far=E - pt[:, :3] - pt[:, 3:6], direct=Ed, V=pt[:, 6])
+        return E + Ed, var, p
 
     def irradiance_torch(self, o, nrm, K, eps, seed=0):
         """The near field alone in plain PyTorch, the reference for the kernel."""
         g = torch.Generator(device=DEV).manual_seed(seed)
         E = torch.empty(len(o), 3, device=DEV)
         var = torch.empty(len(o), device=DEV)
+        parts = torch.empty(len(o), 7, device=DEV)
         for idx in torch.arange(len(o), device=DEV).split(max(1, (1 << 22) // K)):
             d = cosine_rays(nrm[idx], K, g).reshape(-1, 3)
             a = (o[idx] + eps * nrm[idx])[:, None].expand(-1, K, -1).reshape(-1, 3)
             c, hv = first_hit(self.code, a * self.k, d, INTERVAL0 * self.k)
             L = torch.empty(len(a), 3, device=DEV)
             h = c > 0
-            L[h] = self.palette[c[h].long() - 1] + self.bounce_at((hv[h] + 0.5) / self.k)
+            pe, pb = torch.zeros(len(a), 3, device=DEV), torch.zeros(len(a), 3, device=DEV)
+            pe[h], pb[h] = self.palette[c[h].long() - 1], self.bounce_at((hv[h] + 0.5) / self.k)
+            L[h] = pe[h] + pb[h]
             L[~h] = far_light(self.L0f, self.valid, self.n, a[~h] + INTERVAL0 * d[~h], d[~h])
             # Cosine-distributed rays make the estimator pi times their mean radiance.
             L = math.pi * L.reshape(-1, K, 3)
             E[idx] = L.mean(1)
             var[idx] = L.mean(-1).var(1) / K
-        return E, var
+            parts[idx] = torch.cat([math.pi * pe.reshape(-1, K, 3).mean(1), math.pi * pb.reshape(-1, K, 3).mean(1),
+                                    (~h).float().reshape(-1, K).mean(1, keepdim=True)], -1)
+        return E, var, parts
 
     def irradiance_fused(self, o, nrm, K, eps, seed=0):
         """irradiance as one Metal kernel launch, one thread per point. Same estimator, different random rays."""
@@ -704,13 +728,14 @@ class NearField:
         assert s * s == K, "K must be a square, for an s x s grid of strata"
         E = torch.empty(len(o), 3, device=DEV)
         var = torch.empty(len(o), device=DEV)
+        parts = torch.empty(len(o), 7, device=DEV)
         if len(o) == 0:
-            return E, var
+            return E, var, parts
         ip = torch.tensor([self.n, self.code.shape[0], self.k, K, s, RES0, seed], dtype=torch.int32, device=DEV)
         fp = torch.tensor([eps, INTERVAL0], dtype=torch.float32, device=DEV)
         _NEAR_LIB.near_field(o.float().contiguous(), nrm.float().contiguous(), self.code.contiguous(), self.palette.float().contiguous(),
-                             self.bounce, self.L0f, self.valid, E, var, ip, fp, threads=len(o))
-        return E, var
+                             self.bounce, self.L0f, self.valid, E, var, ip, fp, parts, threads=len(o))
+        return E, var, parts
 
 
 def denoise(E, var, ok, p, n, eye, sigma_n=64.0, sigma_p=1.0, sigma_l=1.0):

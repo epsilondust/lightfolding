@@ -1,0 +1,140 @@
+# Splitting the lighting: traced near field, learned far field (Dec 16)
+
+The model's features live on a 64³ grid, and trilinear blending erases anything sharper than about a voxel. That is why contact shadows under legs, sofa bases and corners are missing, and why the shadows of small lamps are soft. `reference.mesh_picture` gets them by tracing.
+
+So the lighting is now split the same way. The app traces the sharp parts per pixel, and the network learns only the smooth parts. Nothing has been trained with it yet.
+
+## The split
+
+The teacher's irradiance at a point is already a sum. `NearField` traces K cosine rays out to INTERVAL0, 4 voxels.
+
+- A ray that hits something returns that voxel's own emission, plus its bounce.
+- A ray that gets out reads the cascade's level 0, the light from beyond 4 voxels.
+- The small lights come in separately, by shadow rays.
+
+`NearField.irradiance(..., parts=True)` now returns these pieces from the same rays:
+
+| part | what it is | who gives it in the app |
+|---|---|---|
+| `emit` | what the near rays hit, by its own emission | traced |
+| `direct` | the small lights, by shadow rays | traced |
+| `V` | the share of near rays that get out | traced |
+| `far` | the light from beyond 4 voxels, through the rays that got out | the network, as V × F |
+| `bounce` | what the near rays hit, by its bounce | the network, as (1 − V) × B |
+
+### Why the network also gives the bounce
+
+The brief asked for near field + direct + the network's far field. Taken literally, that doesn't work in the app.
+
+- **The hit's bounce.** A near ray that hits a wall needs that wall's bounce, which the teacher reads from its cascade. The app has no cascade. Its only source of indirect light is the network.
+- **Blocked far light.** The teacher's far part counts only the rays that get out. So it holds the contact shadow itself: under the sofa, most rays are blocked, and the far part drops sharply. A network that learns it directly has to learn that sharp drop, which is the problem we started with.
+
+So the network learns two smooth fields instead of one sharp one:
+
+- **F**, the mean light arriving from beyond 4 voxels, over the rays that get out;
+- **B**, the mean bounce of what the near rays hit, over the rays that hit.
+
+The app traces V and weighs them: **E = emit + direct + V F + (1 − V) B** (`train_decoder.compose`, and `composeFar` in the app). The contact shadow then comes from V, which is traced per pixel. The network never has to draw it.
+
+Training doesn't need F and B as targets. The loss compares V F with the teacher's far part, and (1 − V) B with its bounce part (`far_loss`). Where V is near 0 or 1, the weight makes the undefined field not matter.
+
+### Training
+
+`train_decoder.py train --target far` trains a model with two fields: 6 outputs for the joint network, 2 per channel for the per-channel model. The default, `--target full`, is unchanged.
+
+The offset inputs are dropped from every new model, as `notes/step4-per-pixel-decoder.md` planned: 70 to 67 inputs for the joint network and 38 to 35 for the per-channel model. Checkpoints without an `offset` key still load with them.
+
+Evaluation composes the same way. The traced parts come from the teacher's own `NearField`, with their own rays (seed 2), as the app traces its own.
+
+## The app
+
+A far-field model's `weights.json` says `"target": "far"`. The app then adds a pass before the decoder, `traceNear`, one thread per pixel.
+
+1. **Snap.** The mesh point moves along its normal's main axis onto the face between the last solid voxel and the first empty one. See "Where the app's queries sit" below for why.
+2. **Near field.** It traces K stratified cosine rays from there, out to 4 voxels, on the room's own 64³ grid, with the same walk as `first_hit`. It keeps the hits' emission, without the small lights, and the share of rays that get out. The mesh's own smooth normal sets the ray directions.
+3. **Small lights.** `findSmallLights` finds them on the CPU at each scene change, as `reference.small_lights` does. `directLight` is the teacher's `DIRECT_METAL` kernel moved into the pixel pass. It uses the PCG hash for its random numbers instead of torch's.
+4. **Decoder.** It runs once per pixel at the snapped point, with the face's normal, and composes.
+
+The starter room's voxel path does the same in its fragment shader, from the face point itself.
+
+The full-target path is unchanged. Its living room output is byte for byte the same, and the starter room's differs by at most 2e-6 from float rounding.
+
+**Flags:** `--rays` sets the near-field rays per pixel (default 16, a square). `--direct-rays` sets the shadow rays (default 4). `--dump-near` and `--dump-direct` write the traced parts.
+
+## Checks, with no training
+
+**The split, on the living room** (`train_decoder.py check`, in `check_parts`):
+
+| check | result |
+|---|---|
+| emit + bounce + far + direct against the full teacher, same rays | rel L1 2.8e-9 |
+| Metal kernel's parts against the PyTorch path's, 1024 different rays each | emit 0.012, bounce 0.016, far 0.015, V within 0.003 |
+| a perfect far-field model, the teacher's own F and B, composed with 16 traced rays | rel L1 0.077 against the full teacher |
+| the full teacher itself from 16 rays | rel L1 0.216 |
+
+The mean parts are emit 0.066, far 0.110, bounce 0.011 and direct 0.010, with 63% of rays getting out.
+
+The perfect model's 0.077 is the cost of 16 traced rays. That's about a third of the full teacher's noise at the same ray count, because only V and the emission are noisy.
+
+**The app's traced parts against PyTorch** (`demo/export.py near`), from the same snapped points, with 256 near and 64 shadow rays in the app and 1024 and 256 in PyTorch:
+
+| | living room | starter room 32³ |
+|---|---|---|
+| near hits' emission | rel L1 0.038, brightness 1.0000 | 0.071, 1.0000 |
+| small lights | rel L1 0.007, brightness 1.0001 | no small lights |
+| share of rays out | mean 0.5175 both, mean difference 0.005 | 0.8602 both, 0.004 |
+
+The rel L1 values are ray noise. The living room has one small light, the lamp's bulb, with 4 faces.
+
+**The app's composition against PyTorch** (`demo/export.py check` with the app's own traced parts). No far-field checkpoint exists yet. So I made stand-ins from the trained ones: the offset inputs' columns dropped, and the output rows repeated for the second field. I deleted them afterward.
+
+| | living room | starter room 32³ |
+|---|---|---|
+| joint | rel L1 0.0008, brightness 1.0006 | 0.0003 |
+| per-channel | rel L1 0.0011, brightness 0.9993 | 0.0005 |
+
+**Training path.** One forward and backward pass of `far_loss` on a pool sample, and the eval and picture paths, run for both architectures. No optimizer step was taken.
+
+## Cost at 1080p, living room, 64³
+
+| model | frame |
+|---|---|
+| wide, full target | 6.7 ms |
+| per-channel, full target | 8.2 ms |
+| joint, far target, 16 rays | 8.5 ms |
+| per-channel, far target, 16 rays | 9.6 ms |
+| joint, far target, 64 rays | 13.2 ms |
+
+The far target runs the decoder once per pixel instead of 1.17 times, and the trace adds about 2 to 3 ms at 16 rays.
+
+16 rays leave visible noise. `out/demo/living_room_near_visibility.png` shows V at 16 rays (left) and 256 (right). The contact shadows under the table, the sofa and the armchair are sharp in both. There's no denoiser yet. `mesh_picture` uses one.
+
+## Where the app's queries sit (item 5)
+
+The brief suspected that training's axis-aligned face points don't match the app's mesh points, and that this explains the living room's brightness: 1.05 in the training-style picture, against 0.45 on the mesh path. I measured it on the app's 510,495 living room pixels.
+
+- **Normals.** 91% are within 5° of an axis, and 95% within 25°. That's close to training's.
+- **Position.** The app's point, half a voxel off the mesh, ranges from 0.6 voxels inside a solid voxel to 0.5 above the face. The median is 0.09 above. Training's points sit exactly on the face.
+
+That position gap matters for traced rays. A ray that starts inside a solid voxel is blocked by its neighbors, which darkens V by up to half. So the app snaps every point onto its face before tracing, as described above.
+
+It doesn't explain the network's brightness, though. On 63,812 of those pixels, I compared the models against the coarse teacher at the snapped face points.
+
+| model | app's point, blended normals | snapped, blended | snapped, face normal |
+|---|---|---|---|
+| wide | 0.62 | 0.64 | 0.64 |
+| perchannel2 | 1.86 | 1.87 | 1.87 |
+
+That's brightness against the teacher, on the npz room. With the app's 3× sky it's 0.55 to 0.57 for wide, and 1.81 to 1.86 for perchannel2.
+
+The query style moves brightness by under 4%. The models are simply wrong on the surfaces the mesh camera sees. The coarse teacher itself is within 9% of the fine-grid teacher that `mesh_picture` uses: 0.91 brightness, rel L1 0.21.
+
+So I changed no training queries. The smallest change that closes the traced parts' gap is the app's snap. The network's gap is what the retrain is for.
+
+## Limits
+
+- **Coarse rays.** The app traces on the 64³ grid, the same one training's teacher uses, not `mesh_picture`'s 512³ grid. Shadows are therefore voxel-shaped, and steps show along some wall edges. A fine grid would need fine sprites for the movable pieces.
+- **Tilted normals.** A tilted mesh normal sends some near rays into the wall's own voxels below the face plane, which darkens V a little. That's 9% of pixels.
+- **Not timed.** `findSmallLights` runs on the CPU at every scene change. It's outside the timed scene change, and I didn't time it.
+- **Joint-only commands.** `compare`, `contact` and `color_line` still assume a full-target model.
+- **Untested on a trained far model.** No far-field model is trained. Whether F and B come out as smooth as expected is what the first run will show.

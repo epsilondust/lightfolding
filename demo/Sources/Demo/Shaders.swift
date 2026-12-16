@@ -9,13 +9,20 @@ struct Uniforms {
     float3 right; float aspect;
     float3 up; float scale;    // scale: the room's largest emission, which the model's output is relative to
     int mode; int lit; int mlp[6];  // mode 0 shades, 1 writes hit points, 2 writes irradiance; lit: features loaded
-    int perChannel; int pad[3];     // 1 for train_decoder.PerChannel, 0 for the joint Decoder
+    int perChannel;                 // 1 for train_decoder.PerChannel, 0 for the joint Decoder
+    int far;                        // 1 for a model trained with --target far: it gives two fields, see composeFar
+    int inputs;                     // the MLP's inputs: 70 or 38 with the offset inputs, 67 or 35 without
+    int rays;                       // near-field rays per pixel, for a far-field model
+    int directRays;                 // shadow rays per pixel to the small lights, for a far-field model
+    int faces;                      // the small lights' faces in the faces buffer
+    int seed; int pad;
     float4 sel;                     // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
 };
 
 // The decoder MLP, as in train_decoder.Decoder.decode: 4 levels of 16 features read trilinearly at the point,
-// then the normal and the point's offset inside its voxel, through 70 -> 64 -> 64 -> 3 and a softplus.
-// Weights are PyTorch's Linear layout, [out][in], at the offsets in u.mlp: weight then bias per layer.
+// then the normal, and the offset inside the voxel for older checkpoints, through 64 -> 64 and a softplus.
+// It gives 3 outputs, or 6 for a far-field model. Weights are PyTorch's Linear layout, [out][in], at the offsets
+// in u.mlp: weight then bias per layer.
 // The MLP's input at a point, all but the normal and the offset: the features of the 4 levels.
 void features(thread float* x, float3 p, constant Uniforms& u, array<texture3d<float>, 16> feats, sampler s) {
     // grid_sample with align_corners=False and border padding is the texture's own normalized, clamped lookup.
@@ -28,27 +35,29 @@ void features(thread float* x, float3 p, constant Uniforms& u, array<texture3d<f
 
 // The MLP's offset-inside-the-voxel input, held constant, as train_decoder.voxel_offset: 0.5 along the face and 0
 // along the normal. The true offset jumps at every voxel boundary, which drew a square grid on flat walls.
+// Models trained since have no such input; their first layer reads only u.inputs entries.
 float3 voxelOffset(float3 nrm) { return 0.5 * (1 - abs(nrm)); }
 
-float3 mlp(thread const float* x, constant Uniforms& u, constant float* w) {
+float softplus(float a) { return a > 20 ? a : log(1 + exp(a)); }  // as torch's, with its threshold of 20
+
+// One row of either model's MLP: inputs -> H -> H -> outputs, each output through a softplus and times the scale.
+void mlpRow(thread const float* x, int H, int outputs, constant Uniforms& u, constant float* w, thread float* out) {
     float h[64], g[64];
-    for (int o = 0; o < 64; o++) {
+    for (int o = 0; o < H; o++) {
         float a = w[u.mlp[1] + o];
-        for (int i = 0; i < 70; i++) a += w[u.mlp[0] + o * 70 + i] * x[i];
+        for (int i = 0; i < u.inputs; i++) a += w[u.mlp[0] + o * u.inputs + i] * x[i];
         h[o] = max(a, 0.0);
     }
-    for (int o = 0; o < 64; o++) {
+    for (int o = 0; o < H; o++) {
         float a = w[u.mlp[3] + o];
-        for (int i = 0; i < 64; i++) a += w[u.mlp[2] + o * 64 + i] * h[i];
+        for (int i = 0; i < H; i++) a += w[u.mlp[2] + o * H + i] * h[i];
         g[o] = max(a, 0.0);
     }
-    float3 e;
-    for (int o = 0; o < 3; o++) {
+    for (int o = 0; o < outputs; o++) {
         float a = w[u.mlp[5] + o];
-        for (int i = 0; i < 64; i++) a += w[u.mlp[4] + o * 64 + i] * g[i];
-        e[o] = a > 20 ? a : log(1 + exp(a));  // softplus, as torch's threshold of 20
+        for (int i = 0; i < H; i++) a += w[u.mlp[4] + o * H + i] * g[i];
+        out[o] = u.scale * softplus(a);
     }
-    return u.scale * e;
 }
 
 // The per-channel model's feature textures, as Weights.featureSizes orders them: levels 0 and 1 are shared by
@@ -57,47 +66,171 @@ uint channelTexture(uint level, uint c, uint k) {
     return level < 2 ? 2 * level + k : (level == 2 ? 4 : 10) + 2 * c + k;
 }
 
-// train_decoder.PerChannel.decode, once per color channel with the same weights: 4 levels of 8 features, then the
-// normal and the offset inside the voxel, through 38 -> 40 -> 40 -> 1 and a softplus.
-float3 decodeChannels(float3 p, float3 nrm, constant Uniforms& u, constant float* w,
-                      array<texture3d<float>, 16> feats, sampler s) {
-    float3 e;
-    for (uint c = 0; c < 3; c++) {
-        float x[38], h[40], g[40];
-        for (uint l = 0; l < 4; l++) {
-            for (uint k = 0; k < 2; k++) {
-                float4 f = feats[channelTexture(l, c, k)].sample(s, p / u.n);
-                x[8 * l + 4 * k] = f.x; x[8 * l + 4 * k + 1] = f.y; x[8 * l + 4 * k + 2] = f.z; x[8 * l + 4 * k + 3] = f.w;
+// Either model at one point: out[0..2] is the irradiance, or for a far-field model the field F, and out[3..5]
+// is a far-field model's field B. The per-channel model (train_decoder.PerChannel.decode) runs once per color
+// channel with the same weights: 4 levels of 8 features, then the normal and, for older checkpoints, the offset.
+void decode(float3 p, float3 nrm, constant Uniforms& u, constant float* w, array<texture3d<float>, 16> feats,
+            sampler s, thread float* out) {
+    if (u.perChannel) {
+        for (uint c = 0; c < 3; c++) {
+            float x[38], o2[2];
+            for (uint l = 0; l < 4; l++) {
+                for (uint k = 0; k < 2; k++) {
+                    float4 f = feats[channelTexture(l, c, k)].sample(s, p / u.n);
+                    x[8 * l + 4 * k] = f.x; x[8 * l + 4 * k + 1] = f.y; x[8 * l + 4 * k + 2] = f.z; x[8 * l + 4 * k + 3] = f.w;
+                }
             }
+            float3 fr = voxelOffset(nrm);
+            x[32] = nrm.x; x[33] = nrm.y; x[34] = nrm.z; x[35] = fr.x; x[36] = fr.y; x[37] = fr.z;
+            mlpRow(x, 40, 1 + u.far, u, w, o2);
+            out[c] = o2[0];
+            out[3 + c] = o2[1];
         }
-        float3 fr = voxelOffset(nrm);
-        x[32] = nrm.x; x[33] = nrm.y; x[34] = nrm.z; x[35] = fr.x; x[36] = fr.y; x[37] = fr.z;
-        for (int o = 0; o < 40; o++) {
-            float a = w[u.mlp[1] + o];
-            for (int i = 0; i < 38; i++) a += w[u.mlp[0] + o * 38 + i] * x[i];
-            h[o] = max(a, 0.0);
-        }
-        for (int o = 0; o < 40; o++) {
-            float a = w[u.mlp[3] + o];
-            for (int i = 0; i < 40; i++) a += w[u.mlp[2] + o * 40 + i] * h[i];
-            g[o] = max(a, 0.0);
-        }
-        float a = w[u.mlp[5]];
-        for (int i = 0; i < 40; i++) a += w[u.mlp[4] + i] * g[i];
-        e[c] = a > 20 ? a : log(1 + exp(a));  // softplus, as torch's threshold of 20
+        return;
     }
-    return u.scale * e;
-}
-
-float3 decode(float3 p, float3 nrm, constant Uniforms& u, constant float* w,
-              array<texture3d<float>, 16> feats, sampler s) {
-    if (u.perChannel) return decodeChannels(p, nrm, u, w, feats, s);
     float x[70];
     features(x, p, u, feats, s);
     x[64] = nrm.x; x[65] = nrm.y; x[66] = nrm.z;
     float3 fr = voxelOffset(nrm);
     x[67] = fr.x; x[68] = fr.y; x[69] = fr.z;
-    return mlp(x, u, w);
+    mlpRow(x, 64, 3 + 3 * u.far, u, w, out);
+}
+
+// ---- The traced parts of a far-field model's lighting, as train_decoder.compose sums them ----
+// The model learns only the smooth parts. The app traces, from each point, what the model's features would blur:
+// which near-field rays are blocked, what those rays hit that glows, and the small lights' direct light.
+
+// PCG hash, as reference.NEAR_METAL draws its rays.
+float rand01(thread uint& s) {
+    s = s * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return float((w >> 22u) ^ w) * 2.3283064e-10f;
+}
+
+uint pcg(uint v) {
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+bool solidAt(int3 v, texture3d<float> albedo, int n) {
+    return all(v >= 0) && all(v < n) && albedo.read(uint3(v)).a > 0.5;
+}
+
+// A mesh lies inside the shell voxels voxelized from it, up to a voxel deep, while training's points sit on voxel
+// faces, and a ray that starts inside a solid voxel is blocked by its neighbors. So the point moves along its
+// normal's main axis onto the face between the last solid voxel and the first empty one above it. axis gets
+// that face's normal.
+float3 snapToFace(float3 p, float3 nrm, texture3d<float> albedo, int n, thread float3& axis) {
+    float3 m = abs(nrm);
+    int a = m.x >= m.y && m.x >= m.z ? 0 : (m.y >= m.z ? 1 : 2);
+    axis = 0;
+    axis[a] = nrm[a] >= 0 ? 1 : -1;
+    float3 q = p;
+    for (int i = 0; i < 3 && solidAt(int3(floor(q)), albedo, n); i++) q += axis;
+    for (int i = 0; i < 2 && !solidAt(int3(floor(q - axis)), albedo, n); i++) q -= axis;
+    q[a] = axis[a] > 0 ? floor(q[a]) : floor(q[a]) + 1;
+    return q;
+}
+
+// reference.NearField's rays on the room's own grid: K stratified cosine rays from o out to INTERVAL0 = 4 voxels.
+// Returns the irradiance from the hits' own emission in xyz, small lights left out, since they come in by
+// directLight, and the share of rays that got out in w.
+float4 nearField(float3 o, float3 nr, int K, thread uint& st, texture3d<float> albedo, texture3d<float> emission,
+                 texture3d<float> small, int n) {
+    float3 a = o + 1e-3 * nr;
+    float3 t = normalize(cross(nr, abs(nr.x) < 0.9 ? float3(1, 0, 0) : float3(0, 1, 0)));
+    float3 b = cross(nr, t);
+    int s = int(sqrt(float(K)) + 0.5);
+    float turn = rand01(st), escaped = 0;
+    float3 emit = 0;
+    for (int j = 0; j < K; j++) {
+        float u1 = (float(j / s) + rand01(st)) / float(s);
+        float phi = 2 * M_PI_F * ((float(j % s) + rand01(st)) / float(s) + turn);
+        float r = sqrt(u1);
+        float3 d = r * cos(phi) * t + r * sin(phi) * b + sqrt(max(1 - u1, 0.0)) * nr;
+        // Amanatides-Woo, as reference.first_hit: it steps into the next voxel first, which skips the start voxel.
+        int3 i = int3(floor(a)), step = int3(sign(d)), hit = int3(-1);
+        step = select(step, int3(1), step == 0);
+        float3 tmax = (float3(i) + float3(step > 0) - a) / d, tdelta = 1 / abs(d);
+        for (int q = 0; q < 15; q++) {
+            int ax = (tmax.x <= tmax.y && tmax.x <= tmax.z) ? 0 : (tmax.y <= tmax.z ? 1 : 2);
+            float tt = tmax[ax];
+            i[ax] += step[ax];
+            tmax[ax] += tdelta[ax];
+            if (tt >= 4.0 || any(i < 0) || any(i >= n)) break;
+            if (albedo.read(uint3(i)).a > 0.5) { hit = i; break; }
+        }
+        if (hit.x < 0) escaped += 1;
+        else if (small.read(uint3(hit)).r < 0.5) emit += emission.read(uint3(hit)).rgb;
+    }
+    return float4(emit * M_PI_F / float(K), escaped / float(K));
+}
+
+// reference.DIRECT_METAL's sampling weight of one face, for a point with a normal.
+float faceWeight(float3 x, float3 nx, float3 c, float3 fn, float lum, float floor_w) {
+    float3 d = c - x;
+    float r2 = max(dot(d, d), 1e-6f);
+    float cx = dot(d, nx), cf = -dot(d, fn);
+    return lum * max(cx * cf, 0.0f) / (r2 * r2) + ((cf > 0 && cx > 0) ? floor_w : 0.0f);
+}
+
+// Face j's center (k = 0), normal (1) or radiance (2).
+float3 faceAt(device const float* f, int j, int k) { return float3(f[9 * j + 3 * k], f[9 * j + 3 * k + 1], f[9 * j + 3 * k + 2]); }
+
+// reference.direct_light: S shadow rays to the small lights' faces, picked in proportion to their unshadowed
+// light by S strata of one walk over the faces. faces holds center, normal and radiance per face, 9 floats.
+float3 directLight(float3 o, float3 nx, device const float* faces, int F, int S, thread uint& st,
+                   texture3d<float> albedo, int n) {
+    if (F == 0 || S == 0) return 0;
+    float3 x = o + 1e-3 * nx;
+    float sum = 0;
+    for (int j = 0; j < F; j++) { float3 L = faceAt(faces, j, 2); sum += faceWeight(x, nx, faceAt(faces, j, 0), faceAt(faces, j, 1), (L.x + L.y + L.z) / 3, 0); }
+    float floor_w = 1e-3f * max(sum / float(F), 1e-12f), total = 0;
+    for (int j = 0; j < F; j++) { float3 L = faceAt(faces, j, 2); total += faceWeight(x, nx, faceAt(faces, j, 0), faceAt(faces, j, 1), (L.x + L.y + L.z) / 3, floor_w); }
+    if (total <= 0) return 0;
+    float3 acc = 0;
+    int j = 0;
+    float3 L0 = faceAt(faces, 0, 2);
+    float wj = faceWeight(x, nx, faceAt(faces, 0, 0), faceAt(faces, 0, 1), (L0.x + L0.y + L0.z) / 3, floor_w), cdf = wj;
+    for (int s = 0; s < S; s++) {
+        float target = (float(s) + rand01(st)) / float(S) * total;
+        while (cdf < target && j < F - 1) {
+            j++;
+            float3 L = faceAt(faces, j, 2);
+            wj = faceWeight(x, nx, faceAt(faces, j, 0), faceAt(faces, j, 1), (L.x + L.y + L.z) / 3, floor_w);
+            cdf += wj;
+        }
+        float3 fn = faceAt(faces, j, 1);
+        float2 jit = float2(rand01(st), rand01(st)) - 0.5;
+        float3 tj = abs(fn.x) > 0.5 ? float3(0, jit.x, jit.y) : (abs(fn.y) > 0.5 ? float3(jit.x, 0, jit.y) : float3(jit.x, jit.y, 0));
+        float3 d = faceAt(faces, j, 0) + tj - x;
+        float r = max(length(d), 1e-6f);
+        d /= r;
+        float w = max(dot(d, nx), 0.0) * max(-dot(d, fn), 0.0) / (r * r) / max(wj / total, 1e-30f);
+        if (w <= 0) continue;
+        // The shadow ray stops just short of the face, so only something in between can block it.
+        int3 i = int3(floor(x)), step = int3(sign(d));
+        step = select(step, int3(1), step == 0);
+        float3 tmax = (float3(i) + float3(step > 0) - x) / d, tdelta = 1 / abs(d);
+        float len = r - 1e-3;
+        for (int q = 0; q < 3 * n; q++) {
+            int ax = (tmax.x <= tmax.y && tmax.x <= tmax.z) ? 0 : (tmax.y <= tmax.z ? 1 : 2);
+            float tt = tmax[ax];
+            i[ax] += step[ax];
+            tmax[ax] += tdelta[ax];
+            if (tt >= len || any(i < 0) || any(i >= n)) break;
+            if (albedo.read(uint3(i)).a > 0.5) { w = 0; break; }
+        }
+        acc += w * faceAt(faces, j, 2);
+    }
+    return acc / float(S);
+}
+
+// train_decoder.compose: the traced parts plus the model's two fields, weighted by the share of rays that got out.
+// near holds the hits' emission and that share, direct the small lights' light.
+float3 composeFar(float4 near, float3 direct, float3 F, float3 B) {
+    return near.xyz + direct + near.w * F + (1 - near.w) * B;
 }
 
 
@@ -248,6 +381,8 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
                          device const float* B [[buffer(2)]],
                          texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
                          array<texture3d<float>, 16> feats [[texture(2)]], texture2d<float, access::write> irradiance [[texture(18)]],
+                         texture2d<float> nearTex [[texture(19)]], texture2d<float> directTex [[texture(20)]],
+                         texture3d<float> albedo [[texture(21)]],
                          uint2 tileId [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
     threadgroup half X[8 * 72], H[8 * 64];  // layer 2 writes back into X
@@ -259,10 +394,14 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
     // A mesh lies inside the shell voxels voxelize.py made from it, so the point moves half a voxel off the
     // surface, toward the air, where the model was trained.
     float3 p = P.xyz + 0.5 * N.xyz;
+    // Each axis normal's weight in the blend, and its sign. A far-field model instead runs once, at the point
+    // snapped onto its voxel face, with that face's normal, as the traced parts were.
+    float3 wgt = select(float3(0), N.xyz * N.xyz, N.xyz * N.xyz >= 1e-3), sgn = sign(N.xyz);
+    if (u.far && diffuse) { p = snapToFace(p, N.xyz, albedo, int(u.n), sgn); wgt = abs(sgn); }
     uint count = 0;
-    for (int i = 0; i < 3 && diffuse; i++) count += N[i] * N[i] >= 1e-3;
+    for (int i = 0; i < 3 && diffuse; i++) count += wgt[i] > 0;
     uint first = simd_prefix_exclusive_sum(count), total = simd_sum(count);
-    float3 E = 0;
+    float3 E = 0, Bf = 0;
     for (uint base = 0; base < total; base += 8) {
         for (uint i = lane; i < 8 * 72; i += 32) X[i] = 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -270,7 +409,7 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
         // inside the voxel, as train_decoder.Decoder.decode orders them.
         uint r = first;
         for (int i = 0; i < 3 && diffuse; i++) {
-            if (N[i] * N[i] < 1e-3) continue;
+            if (wgt[i] == 0) continue;
             if (r >= base && r < base + 8) {
                 threadgroup half* x = X + (r - base) * 72;
                 // grid_sample with align_corners=False and border padding is the texture's normalized, clamped lookup.
@@ -278,8 +417,8 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
                     half4 v = half4(feats[f].sample(s, p / u.n));
                     x[4 * f] = v.x; x[4 * f + 1] = v.y; x[4 * f + 2] = v.z; x[4 * f + 3] = v.w;
                 }
-                x[64 + i] = sign(N[i]);
-                x[67] = x[68] = x[69] = 0.5;  // voxelOffset of the axis normal
+                x[64 + i] = sgn[i];
+                x[67] = x[68] = x[69] = 0.5;  // voxelOffset of the axis normal; padding for models without it
                 x[67 + i] = 0;
             }
             r++;
@@ -291,16 +430,20 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
         // softplus, as torch's threshold of 20, back to the room's scale, weighted for the blend
         r = first;
         for (int i = 0; i < 3 && diffuse; i++) {
-            float k = N[i] * N[i];
-            if (k < 1e-3) continue;
+            float k = wgt[i];
+            if (k == 0) continue;
             if (r >= base && r < base + 8) {
                 float3 a = float3(T[(r - base) * 8], T[(r - base) * 8 + 1], T[(r - base) * 8 + 2]);
+                float3 b = float3(T[(r - base) * 8 + 3], T[(r - base) * 8 + 4], T[(r - base) * 8 + 5]);
                 E += u.scale * select(log(1 + exp(a)), a, a > 20) * k;
+                Bf += u.scale * select(log(1 + exp(b)), b, b > 20) * k;
             }
             r++;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    // A far-field model's E so far is its field F.
+    if (u.far && diffuse) E = composeFar(nearTex.read(px), directTex.read(px).rgb, E, Bf);
     if (inside) irradiance.write(float4(E, 1), px);
 }
 
@@ -314,6 +457,8 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
                                    device const float* B [[buffer(2)]],
                                    texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
                                    array<texture3d<float>, 16> feats [[texture(2)]], texture2d<float, access::write> irradiance [[texture(18)]],
+                                   texture2d<float> nearTex [[texture(19)]], texture2d<float> directTex [[texture(20)]],
+                                   texture3d<float> albedo [[texture(21)]],
                                    uint2 tileId [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
     threadgroup half X[8 * 40], H[8 * 40];  // layer 2 writes back into X
@@ -323,10 +468,12 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
     float4 P = inside ? gpos.read(px) : 0, N = inside ? gnrm.read(px) : 0;
     bool diffuse = inside && P.w == 1;
     float3 p = P.xyz + 0.5 * N.xyz;  // half a voxel toward the air, as in decodePixels
+    float3 wgt = select(float3(0), N.xyz * N.xyz, N.xyz * N.xyz >= 1e-3), sgn = sign(N.xyz);
+    if (u.far && diffuse) { p = snapToFace(p, N.xyz, albedo, int(u.n), sgn); wgt = abs(sgn); }
     uint count = 0;
-    for (int i = 0; i < 3 && diffuse; i++) count += N[i] * N[i] >= 1e-3 ? 3 : 0;
+    for (int i = 0; i < 3 && diffuse; i++) count += wgt[i] > 0 ? 3 : 0;
     uint first = simd_prefix_exclusive_sum(count), total = simd_sum(count);
-    float3 E = 0;
+    float3 E = 0, Bf = 0;
     for (uint base = 0; base < total; base += 8) {
         for (uint i = lane; i < 8 * 40; i += 32) X[i] = 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -334,7 +481,7 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
         // the axis normal, then the offset inside the voxel.
         uint r = first;
         for (int i = 0; i < 3 && diffuse; i++) {
-            if (N[i] * N[i] < 1e-3) continue;
+            if (wgt[i] == 0) continue;
             for (uint c = 0; c < 3; c++, r++) {
                 if (r < base || r >= base + 8) continue;
                 threadgroup half* x = X + (r - base) * 40;
@@ -344,8 +491,8 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
                         x[8 * l + 4 * k] = v.x; x[8 * l + 4 * k + 1] = v.y; x[8 * l + 4 * k + 2] = v.z; x[8 * l + 4 * k + 3] = v.w;
                     }
                 }
-                x[32 + i] = sign(N[i]);
-                x[35] = x[36] = x[37] = 0.5;  // voxelOffset of the axis normal
+                x[32 + i] = sgn[i];
+                x[35] = x[36] = x[37] = 0.5;  // voxelOffset of the axis normal; padding for models without it
                 x[35 + i] = 0;
             }
         }
@@ -356,22 +503,43 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
         // softplus, as torch's threshold of 20, back to the room's scale, weighted for the blend
         r = first;
         for (int i = 0; i < 3 && diffuse; i++) {
-            float k = N[i] * N[i];
-            if (k < 1e-3) continue;
+            float k = wgt[i];
+            if (k == 0) continue;
             for (uint c = 0; c < 3; c++, r++) {
                 if (r < base || r >= base + 8) continue;
-                float a = T[(r - base) * 8];
+                float a = T[(r - base) * 8], b = T[(r - base) * 8 + 1];
                 E[c] += u.scale * (a > 20 ? a : log(1 + exp(a))) * k;
+                Bf[c] += u.scale * (b > 20 ? b : log(1 + exp(b))) * k;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (u.far && diffuse) E = composeFar(nearTex.read(px), directTex.read(px).rgb, E, Bf);
     if (inside) irradiance.write(float4(E, 1), px);
+}
+
+// A far-field model's traced parts for every mesh pixel, before the decoder: the near-field rays into nearTex,
+// as the hits' emission and the share of rays that got out, and the small lights' light into directTex.
+// They start from the point snapped onto its voxel face, and use the mesh's own normal.
+kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* faces [[buffer(1)]],
+                      texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
+                      texture3d<float> albedo [[texture(2)]], texture3d<float> emission [[texture(3)]],
+                      texture3d<float> small [[texture(4)]], texture2d<float, access::write> nearTex [[texture(5)]],
+                      texture2d<float, access::write> directTex [[texture(6)]], uint2 px [[thread_position_in_grid]]) {
+    if (px.x >= nearTex.get_width() || px.y >= nearTex.get_height()) return;
+    float4 P = gpos.read(px), N = gnrm.read(px);
+    if (P.w != 1) { nearTex.write(0, px); directTex.write(0, px); return; }
+    float3 axis, nr = normalize(N.xyz);
+    float3 q = snapToFace(P.xyz + 0.5 * N.xyz, nr, albedo, int(u.n), axis);
+    uint st = pcg(px.x + 8192 * px.y + pcg(uint(u.seed)));
+    nearTex.write(nearField(q, nr, u.rays, st, albedo, emission, small, int(u.n)), px);
+    directTex.write(float4(directLight(q, nr, faces, u.faces, u.directRays, st, albedo, int(u.n)), 0), px);
 }
 
 fragment float4 shadeMesh(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]],
                           texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
-                          texture2d<float> galbedo [[texture(18)]], texture2d<float> irradiance [[texture(19)]]) {
+                          texture2d<float> galbedo [[texture(18)]], texture2d<float> irradiance [[texture(19)]],
+                          texture2d<float> nearTex [[texture(20)]], texture2d<float> directTex [[texture(21)]]) {
     uint2 px = uint2(in.pos.xy);
     float4 P = gpos.read(px), N = gnrm.read(px);
     float3 a = galbedo.read(px).rgb;
@@ -379,6 +547,10 @@ fragment float4 shadeMesh(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)
     // decodePixels lit the point half a voxel off the surface. See there.
     if (u.mode == 1) return float4(P.xyz + 0.5 * N.xyz, diffuse ? 1 : -1);
     if (u.mode == 3) return float4(N.xyz, 0);
+    // A far-field model's traced parts, for demo/export.py check: the hits' emission and the share of rays out,
+    // then the small lights' light.
+    if (u.mode == 4) return nearTex.read(px);
+    if (u.mode == 5) return directTex.read(px);
     float3 E = diffuse && u.lit ? irradiance.read(px).rgb : 0;
     if (u.mode == 2) return float4(E, 1);
     if (P.w == 0) return float4(0.02, 0.02, 0.025, 1);
@@ -426,8 +598,9 @@ Hit march(float3 o, float3 d, float n, texture3d<float> albedo) {
 }
 
 fragment float4 shade(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant float* w [[buffer(1)]],
+                      device const float* faces [[buffer(2)]],
                       texture3d<float> albedo [[texture(0)]], texture3d<float> emission [[texture(1)]],
-                      array<texture3d<float>, 16> feats [[texture(2)]]) {
+                      array<texture3d<float>, 16> feats [[texture(2)]], texture3d<float> small [[texture(18)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
     float3 d = normalize(u.forward + in.uv.x * u.tanHalfFov * u.aspect * u.right + in.uv.y * u.tanHalfFov * u.up);
     Hit h = march(u.eye, d, u.n, albedo);
@@ -441,8 +614,24 @@ fragment float4 shade(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]], 
         float k = h.normal.x != 0 ? (h.normal.x > 0 ? 0 : 1) : h.normal.y != 0 ? (h.normal.y > 0 ? 2 : 3) : (h.normal.z > 0 ? 4 : 5);
         return float4(p, diffuse ? k : -1);
     }
-    float3 E = diffuse && u.lit ? decode(p, h.normal, u, w, feats, s) : 0;
+    float3 E = 0;
+    float4 near = 0;
+    float3 direct = 0;
+    if (diffuse && u.lit) {
+        float out[6];
+        decode(p, h.normal, u, w, feats, s, out);
+        E = float3(out[0], out[1], out[2]);
+        if (u.far) {
+            // The traced parts, from the face point itself, which is where training's points sit.
+            uint st = pcg(uint(in.pos.x) + 8192 * uint(in.pos.y) + pcg(uint(u.seed)));
+            near = nearField(p, h.normal, u.rays, st, albedo, emission, small, int(u.n));
+            direct = directLight(p, h.normal, faces, u.faces, u.directRays, st, albedo, int(u.n));
+            E = composeFar(near, direct, E, float3(out[3], out[4], out[5]));
+        }
+    }
     if (u.mode == 2) return float4(E, 1);
+    if (u.mode == 4) return near;
+    if (u.mode == 5) return float4(direct, 0);
     if (!h.ok) return float4(0.02, 0.02, 0.025, 1);
     float3 a = albedo.read(uint3(h.voxel)).rgb;
     // The selected box gets a red tint, so it's clear what a drag will move. The stamp marked its voxels.

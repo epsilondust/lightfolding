@@ -141,6 +141,9 @@ func makeRenderer(_ device: MTLDevice) throws -> Renderer {
     if let w = arg("--weights") { r.weights = try Weights(device: device, prefix: w) }
     if let f = arg("--features") { try r.loadFeatures(prefix: f) }
     if let x = arg("--exposure") { r.exposure = Float(x)! }
+    // Rays per pixel for a far-field model: near-field rays (a square, as the teacher's) and shadow rays.
+    if let x = arg("--rays") { r.rays = Int(x)! }
+    if let x = arg("--direct-rays") { r.directRays = Int(x)! }
     r.upload()  // again, now that the weights are in: this runs the encoder
     return r
 }
@@ -162,7 +165,7 @@ func bench(_ reps: Int = 20, _ f: () -> Double) -> (gpu: Double, wall: Double) {
     return (gpu.sorted()[reps / 2], wall.sorted()[reps / 2])
 }
 
-let offscreen = ["--snapshot", "--dump-scene", "--dump-hits", "--dump-E", "--dump-normals", "--bench"].contains { args.contains($0) }
+let offscreen = ["--snapshot", "--dump-scene", "--dump-hits", "--dump-E", "--dump-normals", "--dump-near", "--dump-direct", "--bench"].contains { args.contains($0) }
 if offscreen {
     let r = try makeRenderer(MTLCreateSystemDefaultDevice()!)
     if let m = arg("--move") {
@@ -203,6 +206,9 @@ if offscreen {
     if let p = arg("--dump-hits") { write(r.dump(mode: 1, width: 960, height: 720), p) }
     if let p = arg("--dump-E") { write(r.dump(mode: 2, width: 960, height: 720), p) }
     if let p = arg("--dump-normals") { write(r.dump(mode: 3, width: 960, height: 720), p) }  // meshes only
+    // A far-field model's traced parts: the near-field hits' emission and the share of rays out, then the small lights.
+    if let p = arg("--dump-near") { write(r.dump(mode: 4, width: 960, height: 720), p) }
+    if let p = arg("--dump-direct") { write(r.dump(mode: 5, width: 960, height: 720), p) }
     if let p = arg("--snapshot") {
         savePNG(r.snapshot(width: 960, height: 720), width: 960, height: 720, to: p)
         print("saved \(p)")
