@@ -55,6 +55,15 @@ PIECES = {
 }
 
 
+# Objects drawn but never voxelized. The rug is a 1 cm box, which would become a whole voxel layer at 12.5 cm per
+# voxel: a raised slab in the lighting, with the snapped query points and the contact rays starting on top of it.
+THIN = ("rug",)
+
+
+def voxelized(obj):
+    return "lf_kind" in obj and root(obj).name.split(".")[0] not in THIN
+
+
 def root(obj):
     while obj.parent:
         obj = obj.parent
@@ -77,7 +86,7 @@ def voxelize(n):
     emission = np.zeros((n, n, n, 3), np.float32)
     owner = np.zeros((n, n, n), np.int32)
     base = [sigma.copy(), albedo.copy(), emission.copy()]
-    for obj in sorted((o for o in bpy.data.objects if "lf_kind" in o), key=lambda o: ORDER[o["lf_kind"]]):
+    for obj in sorted((o for o in bpy.data.objects if voxelized(o)), key=lambda o: ORDER[o["lf_kind"]]):
         kind = obj["lf_kind"]
         assert kind != "crystal", "the app has no translucent voxels"
         m = (shell_mask if kind == "shell" else inside_mask)(obj, n, h)
@@ -98,7 +107,7 @@ def fine(n):
     h = float(bpy.context.scene["lf_domain"]) / n
     base = np.ones((n, n, n), bool)
     owner = np.zeros((n, n, n), np.uint8)
-    for obj in sorted((o for o in bpy.data.objects if "lf_kind" in o), key=lambda o: ORDER[o["lf_kind"]]):
+    for obj in sorted((o for o in bpy.data.objects if voxelized(o)), key=lambda o: ORDER[o["lf_kind"]]):
         m = (shell_mask if obj["lf_kind"] == "shell" else inside_mask)(obj, n, h)
         solid, p = obj["lf_kind"] != "air", piece_of(obj)
         # A later object overwrites a voxel, as in voxelize: a piece takes it, and air or the base frees it.
@@ -225,8 +234,17 @@ if __name__ == "__main__":
     (sigma, albedo, emission, owner, b_sigma, b_albedo, b_emission), eye = voxelize(n)
     ref = np.load("explainer/scenes/living_room_64.npz") if n == 64 else None
     if ref is not None:
+        # The npz still has the thin objects, so the check skips the voxels they cover.
+        h = float(bpy.context.scene["lf_domain"]) / n
+        thin = np.zeros((n, n, n), bool)
+        for o in bpy.data.objects:
+            if "lf_kind" in o and not voxelized(o):
+                thin |= (shell_mask if o["lf_kind"] == "shell" else inside_mask)(o, n, h)
+        keep = ~np.ascontiguousarray(thin.swapaxes(1, 2))
+        print(f"left out of the grid: {(~keep).sum()} voxels of {', '.join(THIN)}")
         for k, v in (("sigma", sigma), ("albedo", albedo), ("emission", emission)):
-            assert np.array_equal(ref[k][..., 0] if k == "sigma" else ref[k], v), f"{k} differs from living_room_64.npz"
+            r = ref[k][..., 0] if k == "sigma" else ref[k]
+            assert np.array_equal(r[keep], v[keep]), f"{k} differs from living_room_64.npz"
     k = float(args[args.index("--sky") + 1]) if "--sky" in args else 1.0
     sky = np.array(bpy.data.objects["sky_panel"]["lf_emit"], np.float32)
     for e in (emission, b_emission):
@@ -252,4 +270,4 @@ if __name__ == "__main__":
             "room": {"lo": air.min(0).tolist(), "hi": (air.max(0) + 1).tolist()}}
     np.concatenate([p.ravel() for p in parts]).tofile(prefix + ".bin")
     json.dump(meta, open(prefix + ".json", "w"), indent=1)
-    print(f"saved {prefix}.bin and .json" + (", base plus pieces matches living_room_64.npz" if ref is not None else ""))
+    print(f"saved {prefix}.bin and .json" + (", base plus pieces matches living_room_64.npz, but for the thin objects" if ref is not None else ""))

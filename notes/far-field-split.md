@@ -213,3 +213,11 @@ The contact rays now cost about 10 ms at 16 rays. The rest of the frame is the d
 A scene change now takes 13.0 ms, up from 11.5 ms, because it also stamps the fine grid and its mask.
 
 Tracing at half resolution and upsampling through the denoiser would cut the rays by 4×. The denoised V is smooth enough for that. Its silhouettes would need an edge-aware upsample.
+
+### The rug left out of the grids
+
+The rug is a 1 cm box. Voxelizing made it a whole voxel layer, 12.5 cm thick at 64³. That raised a slab in the lighting, and the snapped query points and the contact rays started on top of it. It also overwrote the bottom two layers of the coffee table's legs, because the rug is voxelized after the table.
+
+`demo/living_room.py` now leaves objects in its `THIN` list out of both the 64³ grid and the fine grid. The app still draws the rug's mesh. The floor under it lights with the wood's albedo.
+
+The coffee table's box now reaches the floor: it was 3 voxels tall from y = 3, and it's 5 tall from y = 1. The check against `living_room_64.npz` skips the rug's 795 voxels, since the npz, which training's evaluation uses, still has the rug.
