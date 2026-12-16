@@ -3,6 +3,7 @@
 Run:
     uv run python train_decoder.py overfit             # train on one room, as a gate
     uv run python train_decoder.py train --minutes 60 --level0 one  # train on a pool of rooms, then evaluate
+    uv run python train_decoder.py train --steps 18000 # a step budget instead of a time budget
     uv run python train_decoder.py contact             # 24 wide rooms by the exact cascade, to check by eye
     uv run python train_decoder.py contact --chairs 0.5  # the same for 24 rooms of the chairs family
     uv run python train_decoder.py check               # self-check of per-light targets, symmetry and channel swaps
@@ -376,15 +377,17 @@ def loss_fn(name, p, y, scale):
     return rel_l1(p, y) if name == "l1" else rel_l2(p, y, scale)
 
 
-def train_loop(model, pool, minutes, P, rays=K_TRAIN, loss_name="l2", tiers=None, log=100, check_every=1000):
-    """Adam with rung 3's stable recipe: peak 5e-4, warm-up, cosine decay over elapsed time, gradients clipped.
+def train_loop(model, pool, minutes, P, rays=K_TRAIN, loss_name="l2", tiers=None, log=100, check_every=1000, steps=None):
+    """Adam with rung 3's stable recipe: peak 5e-4, warm-up, cosine decay, gradients clipped.
+    The schedule and the stop follow elapsed time, or the step count when steps is given. A step budget keeps
+    runs comparable when other jobs share the machine, since a busy machine then costs time, not training.
     Every check_every steps it scores the test tiers on a few rooms each."""
     torch.manual_seed(0)
     opt = torch.optim.Adam(model.parameters(), lr=5e-4)
     g, rng = torch.Generator(device=DEV).manual_seed(0), np.random.default_rng(0)
     t0, step, t_data = time.time(), 0, 0.0
     while True:
-        f = (time.time() - t0) / (60 * minutes)
+        f = step / steps if steps else (time.time() - t0) / (60 * minutes)
         if f >= 1:
             sync()
             return step, time.time() - t0, t_data
@@ -740,7 +743,8 @@ def compare(tags, P=16384):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=("overfit", "train", "eval", "compare", "contact", "check"))
-    ap.add_argument("--steps", type=int, default=2000, help="overfit steps")
+    ap.add_argument("--steps", type=int, default=None,
+                    help="overfit steps (default 2000); with train, a step budget that replaces --minutes")
     ap.add_argument("--minutes", type=float, default=30, help="training time budget")
     ap.add_argument("--points", type=int, default=32768, help="surface points per step")
     ap.add_argument("--level0", choices=("full", "one", "none"), default="full",
@@ -785,14 +789,14 @@ def main():
         check()
         return
     if args.cmd == "overfit":
-        overfit(args.steps, args.loss, args.arch, args.level0, args.channel_start)
+        overfit(args.steps or 2000, args.loss, args.arch, args.level0, args.channel_start)
         return
     if args.cmd == "train":
         solid, cos = weights()
         model = build(args.arch, args.level0, args.channel_start).to(DEV)
         tiers = make_tiers(solid, cos)
         pool = Pool(train_scenes(), args.pool, args.refresh, solid, cos, args.symmetries)
-        steps, secs, t_data = train_loop(model, pool, args.minutes, args.points, args.rays, args.loss, tier_rooms(tiers))
+        steps, secs, t_data = train_loop(model, pool, args.minutes, args.points, args.rays, args.loss, tier_rooms(tiers), steps=args.steps)
         os.makedirs("out/decoder", exist_ok=True)
         torch.save({"state": model.state_dict(), "steps": steps, "secs": secs, "rays": args.rays, "loss": args.loss,
                     "points": args.points, "level0": args.level0, "pool": args.pool, "refresh": args.refresh,
