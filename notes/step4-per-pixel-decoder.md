@@ -542,3 +542,118 @@ The target's chroma is 0.476, and the noise floor is 0.013. The per-channel mode
 ### Evaluation
 
 Every eval tier now also prints the output's chroma against the target's, and the red-blue swap probe from the section above. On two wide held-out rooms, `model_wide.pt` gives chroma 0.009 against the target's 0.249, and the swap moves its output by 0.0075 against a true swap's 0.0043, which confirms the earlier finding.
+
+## The 1-hour per-channel run: results (Dec 15)
+
+The run used this command:
+
+```
+uv run python train_decoder.py train --arch perchannel --channel-start 2 --level0 one --chairs 0.5 --symmetries 4 --points 32768 --minutes 60 --tag _perchannel
+```
+
+It ran at commit 1854930, with the direct-light teacher. The checkpoint is `out/decoder/model_perchannel.pt`, and the log is `out/decoder/log_perchannel.txt`.
+
+### Summary
+
+- **Color is fixed.** The red-blue swap probe gives 0.0000 on every tier. The output's chroma is now 0.24–0.35, against the targets' 0.31–0.46. The wide model's chroma was 0.01–0.02.
+- **Accuracy is worse than the wide model on every tier.** Held-out error went from 0.24 to 0.31. The never-trained rooms went from 0.32 to 0.50, and their brightness from 0.83 to 0.63.
+- **The run got about a third of the wide run's steps.** It did 15,452 steps against the wide run's 44,147. Part of that is the heavier model and the 64³ chairs rooms. Part of it is contention from another job, described below.
+- **The living room fails badly.** It scores rel L1 1.81 with brightness 2.30. The floor and rug are far too bright, and the back wall is too dark.
+
+### Training
+
+- 15,452 steps in 3,600 s, at 233 ms per step. About 41% of the time went to making targets.
+- The coder's estimate was about 28,000 steps, at about 128 ms per step on average.
+- **The GPU was idle at the start, but not for the whole run.** About 10 minutes in, another session started `text_furniture.py data` in FromThinAir. That job runs 10 CPU worker processes, and it was still running when training ended. The step time went from 166 ms at that point to 225 ms by the end. A Parallels VM was also running, at about 20% CPU. So a share of the slowdown is contention, and the step count is lower than it would have been on an idle machine.
+- The in-training checks were noisy until about step 11,000. Held-out error jumped between 0.34 and 0.69, and brightness between 0.81 and 1.44. After that they settled.
+
+| Step | Held-out seeds rel L1 / bright. | Held-out combination | Never trained |
+|---|---|---|---|
+| 2,000 | 0.507 / 0.81 | 0.607 / 0.85 | 0.596 / 0.96 |
+| 6,000 | 0.387 / 0.98 | 0.451 / 1.04 | 0.502 / 0.71 |
+| 11,000 | 0.341 / 1.05 | 0.343 / 0.94 | 0.450 / 0.75 |
+| 13,000 | 0.312 / 1.02 | 0.330 / 0.96 | 0.473 / 0.65 |
+| 15,000 | 0.299 / 0.98 | 0.332 / 0.93 | 0.519 / 0.59 |
+
+At step 15,000, the wide run was at 0.285, 0.293 and 0.371. So on the held-out tiers, the per-channel model is close to the wide model at the same step. On the never-trained rooms it is clearly behind, and it was getting darker over the last 4,000 steps.
+
+### Both models on the same rooms
+
+Each model was scored on the same rooms, at 16,384 face points per room, against 256-ray targets from the direct-light teacher.
+
+The tiers differ from the ones in the wide run's own write-up. With `--chairs 0.5`, the held-out seeds tier now includes chairs rooms, so it has 32 rooms instead of 30. The held-out chairs set is the chairs family's seeds 224–231. Training never sees those seeds, in any family. The raw output is in `out/decoder/eval_perchannel_vs_wide.txt`.
+
+Chroma is the mean over points of (max − min) / max. The swap columns are the red-blue swap probe. The first is the swapped output against the original output with its own R and B swapped, where 0 means the model reads color. The second is the original output against its own swap, which gives the scale.
+
+| Rooms | Model | Rel L1 | Brightness | Chroma (target) | Swap: against true swap | Swap: scale |
+|---|---|---|---|---|---|---|
+| Held-out seeds (32) | per-channel | 0.310 | 1.059 | 0.351 (0.443) | 0.0000 | 0.190 |
+| | wide | 0.245 | 0.999 | 0.012 | 0.0096 | 0.0066 |
+| Held-out combination (16) | per-channel | 0.307 | 1.086 | 0.267 (0.310) | 0.0000 | 0.146 |
+| | wide | 0.210 | 0.996 | 0.010 | 0.0072 | 0.0053 |
+| Held-out chairs (8) | per-channel | 0.414 | 1.058 | 0.277 (0.394) | 0.0000 | 0.166 |
+| | wide | 0.305 | 1.057 | 0.013 | 0.0153 | 0.0065 |
+| Never trained (2) | per-channel | 0.505 | 0.632 | 0.242 (0.381) | 0.0000 | 0.202 |
+| | wide | 0.322 | 0.831 | 0.018 | 0.0219 | 0.0087 |
+| Cornell | per-channel | 0.648 | 0.504 | 0.272 (0.463) | 0.0000 | 0.191 |
+| | wide | 0.440 | 0.718 | 0.015 | 0.0354 | 0.0079 |
+| Hero room | per-channel | 0.432 | 0.698 | 0.214 (0.300) | 0.0000 | 0.211 |
+| | wide | 0.262 | 0.886 | 0.021 | 0.0166 | 0.0090 |
+| Living room | per-channel | 1.806 | 2.296 | 0.269 (0.362) | 0.0000 | 0.149 |
+| | wide | 0.527 | 0.873 | 0.020 | 0.0195 | 0.0128 |
+
+The per-channel model still reaches only about 60–80% of the target's chroma. Its color is exact in how it follows the input, but it is muted. The held-out noise floor is 0.016.
+
+### The living room
+
+These scores use the voxel-face path, the same scoring as the tiers above.
+
+| Model | Teacher | Rel L1 | Brightness |
+|---|---|---|---|
+| per-channel | direct | 1.806 | 2.296 |
+| per-channel | cascade | 1.771 | 2.244 |
+| wide | direct | 0.527 | 0.873 |
+| wide | cascade | 0.523 | 0.854 |
+
+The earlier figure for the wide model was rel L1 0.699 with brightness 0.639, and these numbers do not reproduce it. The living room picture's own numbers do match it closely: picture rel L1 0.709, brightness 0.638. So the earlier figure was most likely the picture score, which uses camera-visible pixels, not the voxel-face score.
+
+### Pictures
+
+Each picture's tiles are cascade | decoder | rung 3 lobe model | 4× the decoder's absolute error.
+
+| Picture | Decoder picture rel L1 | Decoder brightness |
+|---|---|---|
+| `out/decoder/living_room_perchannel.png` | 0.782 | 1.186 |
+| `out/decoder/living_room_wide.png` (for comparison) | 0.709 | 0.638 |
+| `out/decoder/cornell_perchannel.png` | 0.613 | 0.642 |
+| `out/decoder/room64_perchannel.png` | 0.616 | 1.023 |
+| `out/decoder/s224_perchannel.png` | 0.692 | 1.678 |
+| `out/decoder/s225_perchannel.png` | 0.197 | 1.099 |
+| `out/decoder/s1000003_perchannel.png` | 0.368 | 1.231 |
+
+What the pictures show:
+
+- **The color is real now.** Cornell's red and green walls and the tinted glass come through, and so do the living room's warm lamp and wall tones.
+- **Horizontal banding.** Fine horizontal stripes cross flat faces. They are clearest on the Cornell blocks and on the large blocks in s224. This may come from `--channel-start 2`, where the color features start at level 1, at a 2-voxel spacing. That is untested.
+- **Dark surfaces come out too bright.** The dark blocks in s224 come out mid-purple, and that picture's brightness is 1.68. This is the same fault the wide model showed on dark pillars, now stronger.
+- **The living room has its light in the wrong places.** The floor and rug are washed out, and the back wall and ceiling are too dark.
+
+### Timing and size
+
+| Scene | Conv net, once per change | Decoder at 256² (fp32 / fp16) | Decoder at 1080p (fp32 / fp16) |
+|---|---|---|---|
+| 32³ room | 5.3 ms | 6.37 / 5.10 ms | 151.9 / 151.0 ms |
+| 64³ hero room | 13.6 ms | 5.08 / 5.24 ms | 131.4 / 144.2 ms |
+
+The MLP does 18,960 FLOPs per pixel, plus 1,536 for the trilinear reads. The encoder has 68,600 parameters, and the decoder MLP has 3,241, which is 6.5 KB in fp16. In PyTorch the decoder is about 2.7 times slower than the joint one at 1080p, since it runs three times. These timings were taken while the other CPU job was still running.
+
+### What this suggests
+
+The architecture fixed color, as designed. What it lost is accuracy, and most of all on rooms unlike the training mix: Cornell, the hero room and the living room.
+
+Two things are mixed together in this run:
+
+- fewer steps, from a heavier model, 64³ chairs rooms and a busy machine;
+- the architecture itself.
+
+The in-training checks at equal steps point to steps as the bigger factor on the held-out tiers. They do not explain the never-trained rooms, which got darker late in the run, or the living room's 2.3× brightness. A next run should separate the two causes before anything else is changed.
