@@ -174,11 +174,13 @@ def train_seeds():
 
 def mix(seed, family=None):
     """A training room for a seed: the wide family most of the time, rungs 2 to 4 for the rest, and 64^3 for a fifth.
-    Returns procgen's (scene, params)."""
+    Chairs rooms are always 64^3, where the chairs read as chairs, as in the living room.
+    Each step trains on one room, so rooms of both sizes mix freely. Returns procgen's (scene, params)."""
     rng = np.random.default_rng([99, seed])
-    fam = rng.choice(list(MIX), p=list(MIX.values()))
-    n = 64 if rng.random() < BIG else 32
-    return procgen.generate(family or str(fam), seed, n, DEV)
+    drawn = str(rng.choice(list(MIX), p=list(MIX.values())))  # always drawn, so the size draw below stays put
+    fam = family or drawn
+    n = 64 if rng.random() < BIG or fam == "chairs" else 32
+    return procgen.generate(fam, seed, n, DEV)
 
 
 def train_scenes():
