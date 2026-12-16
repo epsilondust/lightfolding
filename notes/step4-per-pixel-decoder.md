@@ -657,3 +657,121 @@ Two things are mixed together in this run:
 - the architecture itself.
 
 The in-training checks at equal steps point to steps as the bigger factor on the held-out tiers. They do not explain the never-trained rooms, which got darker late in the run, or the living room's 2.3× brightness. A next run should separate the two causes before anything else is changed.
+
+## The 40,000-step per-channel run: results (Dec 16)
+
+The run used this command:
+
+```
+uv run python train_decoder.py train --arch perchannel --channel-start 2 --level0 one --chairs 0.5 --symmetries 4 --points 32768 --steps 40000 --tag _perchannel2
+```
+
+It is the same setup as the 1-hour per-channel run, with the direct-light teacher. The difference is the budget. This run used the new `--steps` option (commit c521694), so the learning-rate schedule follows the step count instead of the clock. The checkpoint is `out/decoder/model_perchannel2.pt`, and the log is `out/decoder/log_perchannel2.txt`.
+
+A 2-hour time-budget run with the same tag was started first. It was stopped at step 5,000 when the user asked for a step budget instead, and it saved no checkpoint. Its log is kept as `out/decoder/log_perchannel2_stopped.txt`.
+
+### Summary
+
+- **With enough steps, the per-channel model beats the wide model on most tiers.** Held-out error is 0.194 against the wide model's 0.245. The held-out chairs are 0.270 against 0.305. The held-out combination is 0.193 against 0.210.
+- **Color stays exact.** The red-blue swap probe gives 0.0000 on every tier. Chroma rose to about 75–95% of the target's, up from 60–80% in the 1-hour run.
+- **The never-trained rooms are close to the wide model, and their brightness is now right.** The tier scores 0.328 against wide's 0.322, but with brightness 0.986 against 0.831. Cornell is better than wide, at 0.375 against 0.440. The hero room is a little worse, at 0.304 against 0.262.
+- **The living room is still the weak spot.** Its voxel-face score is 0.953 with brightness 1.62, against wide's 0.527 and 0.873. It is about twice as good as the 1-hour run's 1.81. Its picture score is closer to the wide model: 0.725 with brightness 1.05, against wide's 0.709 and 0.638.
+
+### Training
+
+- 40,000 steps in 7,208 s, at 180 ms per step. About 33% of the time went to making targets.
+- The 1-hour run did 15,452 steps, so this run had about 2.6 times as many.
+- **Contention.** The FromThinAir `text_furniture.py redraw` job, from another session, was running when training started. It was left alone. The monitor last saw it at 09:28, about 47 minutes in, near step 16,700. The rest of the run had the machine to itself. No demo process or coder GPU check showed up in the monitor. The step time reported in the log stayed between 152 and 208 ms. The slowest readings came in the first few minutes, while the redraw job was running, and there was no sudden jump later.
+
+The in-training checks were noisy until about step 20,000, then settled.
+
+| Step | Held-out seeds rel L1 / bright. | Held-out combination | Never trained |
+|---|---|---|---|
+| 10,000 | 0.375 / 0.95 | 0.341 / 0.92 | 0.553 / 0.57 |
+| 15,000 | 0.306 / 1.02 | 0.293 / 1.02 | 0.414 / 0.76 |
+| 20,000 | 0.261 / 0.98 | 0.264 / 0.97 | 0.348 / 0.90 |
+| 25,000 | 0.232 / 0.93 | 0.245 / 0.94 | 0.389 / 0.73 |
+| 30,000 | 0.236 / 1.06 | 0.241 / 1.04 | 0.346 / 1.04 |
+| 35,000 | 0.225 / 1.01 | 0.230 / 1.02 | 0.337 / 1.02 |
+| 40,000 | 0.220 / 1.01 | 0.221 / 1.01 | 0.324 / 0.98 |
+
+At step 15,000 this run matches the 1-hour run at the same step (0.299, 0.332 and 0.519 there). That supports the earlier reading: the 1-hour run was short of steps, and the architecture was not the main problem. The never-trained rooms no longer drift darker late in the run. Their brightness settles near 1.0 once the learning rate falls.
+
+### Three models on the same rooms
+
+Each model was scored on the same rooms, at 16,384 face points per room, against 256-ray targets from the direct-light teacher. The tiers, chroma and swap columns are as defined in the 1-hour per-channel section above. The raw output is in `out/decoder/eval_perchannel2_vs_others.txt`.
+
+| Rooms | Model | Rel L1 | Brightness | Chroma (target) | Swap: against true swap | Swap: scale |
+|---|---|---|---|---|---|---|
+| Held-out seeds (32) | per-channel 40k | **0.194** | 1.024 | 0.380 (0.443) | 0.0000 | 0.192 |
+| | per-channel 1 h | 0.310 | 1.059 | 0.351 | 0.0000 | 0.190 |
+| | wide | 0.245 | 0.999 | 0.012 | 0.0096 | 0.0066 |
+| Held-out combination (16) | per-channel 40k | **0.193** | 1.021 | 0.278 (0.310) | 0.0000 | 0.147 |
+| | per-channel 1 h | 0.307 | 1.086 | 0.267 | 0.0000 | 0.146 |
+| | wide | 0.210 | 0.996 | 0.010 | 0.0072 | 0.0053 |
+| Held-out chairs (8) | per-channel 40k | **0.270** | 1.054 | 0.308 (0.394) | 0.0000 | 0.150 |
+| | per-channel 1 h | 0.414 | 1.058 | 0.277 | 0.0000 | 0.166 |
+| | wide | 0.305 | 1.057 | 0.013 | 0.0153 | 0.0065 |
+| Never trained (2) | per-channel 40k | 0.328 | **0.986** | 0.259 (0.381) | 0.0000 | 0.189 |
+| | per-channel 1 h | 0.505 | 0.632 | 0.242 | 0.0000 | 0.202 |
+| | wide | **0.322** | 0.831 | 0.018 | 0.0219 | 0.0087 |
+| Cornell | per-channel 40k | **0.375** | 0.958 | 0.307 (0.463) | 0.0000 | 0.247 |
+| | per-channel 1 h | 0.648 | 0.504 | 0.272 | 0.0000 | 0.191 |
+| | wide | 0.440 | 0.718 | 0.015 | 0.0354 | 0.0079 |
+| Hero room | per-channel 40k | 0.304 | 0.995 | 0.212 (0.300) | 0.0000 | 0.163 |
+| | per-channel 1 h | 0.432 | 0.698 | 0.214 | 0.0000 | 0.211 |
+| | wide | **0.262** | 0.886 | 0.021 | 0.0166 | 0.0090 |
+| Living room | per-channel 40k | 0.953 | 1.618 | 0.374 (0.362) | 0.0000 | 0.228 |
+| | per-channel 1 h | 1.806 | 2.296 | 0.269 | 0.0000 | 0.149 |
+| | wide | **0.527** | 0.873 | 0.020 | 0.0195 | 0.0128 |
+
+The held-out noise floor is 0.016, as before.
+
+### The living room
+
+These scores use the voxel-face path.
+
+| Model | Teacher | Rel L1 | Brightness |
+|---|---|---|---|
+| per-channel 40k | direct | 0.953 | 1.618 |
+| per-channel 40k | cascade | 0.937 | 1.581 |
+| per-channel 1 h | direct | 1.806 | 2.296 |
+| wide | direct | 0.527 | 0.873 |
+
+The living room is the only scene where the voxel-face score and the picture score disagree this much. The faces are 62% too bright on average, but the camera-visible pixels are only 5% too bright. That suggests the excess sits on faces the camera does not see, such as the undersides and backs of furniture, or the inside faces of thin parts. That is a guess and has not been checked.
+
+### Pictures
+
+Each picture's tiles are cascade | decoder | 4× the decoder's absolute error. The rung 3 lobe tile was dropped from these pictures (commit fb97014).
+
+| Picture | Decoder picture rel L1 | Decoder brightness |
+|---|---|---|
+| `out/decoder/living_room_perchannel2.png` | 0.725 | 1.049 |
+| `out/decoder/living_room_wide.png` (for comparison) | 0.709 | 0.638 |
+| `out/decoder/cornell_perchannel2.png` | 0.384 | 1.031 |
+| `out/decoder/room64_perchannel2.png` | 0.439 | 1.227 |
+| `out/decoder/s224_perchannel2.png` | 0.269 | 1.254 |
+| `out/decoder/s225_perchannel2.png` | 0.113 | 0.942 |
+| `out/decoder/s1000003_perchannel2.png` | 0.215 | 1.126 |
+
+What the pictures show:
+
+- **The living room looks right in color and overall level.** The wall is the right warm pink and the lamp glows. The rug and floor are now close in brightness to the cascade. The cushions and the floor in front of the table are a little too warm and too dark.
+- **Cornell is much closer.** The red and green walls are correct, and the brightness is right. The floor and ceiling miss some of the colored bleed from the walls, and the shadow next to the red wall is too dark.
+- **Horizontal banding is still there.** It is weaker than in the 1-hour run, but it still shows on the large dark faces in s224 and in the hero room. That still points at `--channel-start 2`, which remains untested.
+- **Dark surfaces are still too bright.** The dark blocks in s224 come out lighter and bluer than the cascade, and the chair turns olive. The picture's brightness is 1.25, down from 1.68.
+
+### Timing and size
+
+| Scene | Conv net, once per change | Decoder at 256² (fp32 / fp16) | Decoder at 1080p (fp32 / fp16) |
+|---|---|---|---|
+| 32³ room | 4.2 ms | 3.90 / 3.93 ms | 122.3 / 120.2 ms |
+| 64³ hero room | 10.9 ms | 3.96 / 3.96 ms | 125.3 / 123.7 ms |
+
+The model size is unchanged: 18,960 FLOPs per pixel in the MLP, 68,600 encoder parameters, and 3,241 decoder MLP parameters. These timings ran on an idle machine, which explains why they are faster than the 1-hour run's.
+
+### What this suggests
+
+The 1-hour run's weak scores came mostly from too few steps. Given 40,000 steps, the per-channel model reads color exactly and is more accurate than the wide model on every held-out tier and on Cornell. It still trails the wide model on the hero room and the living room.
+
+The open faults are the living room's excess on faces the camera cannot see, the horizontal banding, and dark surfaces that come out too bright. Of these, only the banding has a named suspect, `--channel-start 2`.
