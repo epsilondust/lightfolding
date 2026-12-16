@@ -159,6 +159,8 @@ def wide(rng, n, room_lights=False):
       - A window is an opening through a thickened wall, with a glowing panel at the shell behind it, so the room
         sees the panel only through the opening, as the living room sees its daylight.
       - A pendant is a small glowing cube on a cord from the ceiling. A lamp is one on a post standing on the floor.
+    It also keeps the walls closed where wide rooms have openings, so the only way out of the room is through
+    a window, which ends at its glowing panel. The openings are still drawn, so the rest of the room is unchanged.
     Left off, the rooms and the random draws are exactly as before.
     Returns the scene grids and params."""
     s = n / 32
@@ -178,7 +180,8 @@ def wide(rng, n, room_lights=False):
         x0, y0, z0, x1, y1, z1 = b
         sigma[x0:x1, y0:y1, z0:z1], alb[x0:x1, y0:y1, z0:z1] = solid, a
 
-    # Openings: rectangular holes through the side and back walls. Outside the room is black.
+    # Openings: rectangular holes through the side and back walls. Outside the room is black, so room_lights,
+    # which stands for a real room seen from inside, draws them but leaves the wall closed.
     p["openings"] = []
     for _ in range(int(rng.integers(0, 3))):
         wall = int(rng.integers(3))  # 0 and 1 are the x walls, 2 the back wall
@@ -189,9 +192,10 @@ def wide(rng, n, room_lights=False):
             hole = (wall * (n - 1), slice(v, v + h), slice(u, min(u + w, n - 1)))
         else:
             hole = (slice(u, u + w), slice(v, v + h), n - 1)
-        sigma[hole] = 0
-        alb[hole] = 0
-        p["openings"].append([wall, u, v, w, h])
+        if not room_lights:
+            sigma[hole] = 0
+            alb[hole] = 0
+            p["openings"].append([wall, u, v, w, h])
 
     # Geometry, painted before the lights so that a light is never covered.
     p["blockers"] = []
@@ -380,6 +384,34 @@ if __name__ == "__main__":
                     region = (slice(x0, x0 + sx), slice(1, 1 + sy), slice(z0, z0 + sz))
                     assert (a["sigma"][region][..., 0][s] == SOLID).all(), "a chair voxel is missing"
                     assert torch.allclose(a["albedo"][region][s], torch.tensor(alb)), "a chair voxel has the wrong albedo"
+                # No line of sight leaves the room except through an open front: rays from points in the air, in
+                # all directions and aimed through each window, must stop at something. Through a window, that is its panel.
+                from reference import DEV, code_grid, first_hit
+
+                code, palette = code_grid(a["sigma"], a["emission"])
+                g = torch.Generator().manual_seed(seed)
+                air = (a["sigma"] == 0).all(-1).nonzero()
+                o = air[torch.randint(len(air), (4,), generator=g)].float() + 0.5
+                d = torch.nn.functional.normalize(torch.randn(4, 2000, 3, generator=g), dim=-1)
+                for wall, u, v, w, h in [l["at"][1:6] for l in p["lights"] if l["kind"] == "window"]:
+                    # Points on the panel, inside the opening's outline. The panel is the shell behind the opening.
+                    q = torch.rand(4, 500, 2, generator=g)
+                    up, across = v + q[..., 0] * h, u + q[..., 1] * w
+                    shell = torch.full_like(up, wall * (n - 1) + 0.5 if wall < 2 else n - 0.5)
+                    q = torch.stack([shell, up, across] if wall < 2 else [across, up, shell], -1)
+                    d = torch.cat([d, torch.nn.functional.normalize(q - o[:, None], dim=-1)], 1)
+                oo, dd = o[:, None].expand_as(d).reshape(-1, 3), d.reshape(-1, 3)
+                hit, hv = (t.cpu() for t in first_hit(code.to(DEV), oo.to(DEV), dd.to(DEV), 3 * n))
+                # A ray may leave only through the front, when it is open: the side its exit lies on.
+                t = torch.where(dd > 0, (n - oo) / dd, torch.where(dd < 0, -oo / dd, torch.inf))
+                out_front = (t.argmin(-1) == 2) & (dd[:, 2] < 0) & p["open_front"]
+                assert ((hit > 0) | out_front).all(), "a line of sight leaves the room"
+                aimed = torch.zeros(4, d.shape[1], dtype=torch.bool)
+                aimed[:, 2000:] = True
+                at = palette[hit.long().clamp(min=1) - 1].sum(-1) > 0
+                # A ray aimed at a panel ends on it, unless a chair, a lamp or other geometry is in the way first.
+                ends = (hv[:, 0] == 0) | (hv[:, 0] == n - 1) | (hv[:, 2] == n - 1)
+                assert (at | ~ends | ~aimed.reshape(-1)).all(), "a window's opening shows bare wall instead of its panel"
             if fam in ("wide", "chairs"):
                 # Each light has its own color, so the decoder's training can tell them apart by emission.
                 colors = torch.unique(a["emission"].reshape(-1, 3), dim=0)
