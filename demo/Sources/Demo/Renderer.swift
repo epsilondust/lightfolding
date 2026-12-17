@@ -126,9 +126,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     let decodePipeline: MTLComputePipelineState
     let decodePerChannelPipeline: MTLComputePipelineState
     let tracePipeline: MTLComputePipelineState, denoisePipeline: MTLComputePipelineState
-    /// The denoiser's ping-pong pair: visibility and its variance.
+    /// The denoiser's ping-pong pairs: visibility and its variance, then the small lights' light and its variance.
     var denoiseTex: [MTLTexture] = []
-    /// Edge-aware smoothing of the traced visibility, as mesh_picture does. The d key and --no-denoise turn it off.
+    /// Edge-aware smoothing of the traced visibility, and in far mode of the small lights' light, as mesh_picture does.
+    /// The d key and --no-denoise turn it off.
     var denoise = true
     /// A far-field model's traced parts, at the size of the last frame: the near-field rays' hits' emission and
     /// the share of rays that got out, then the small lights' light.
@@ -142,10 +143,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// mesh point, as mesh_picture traces them. The c key and --contact turn it on. It is a stand-in until a
     /// far-field model is trained: the model already learned the near field's light, so this darkens corners twice.
     var contact = false
-    /// The contact rays' fine grid, from living_room.py --fine and --fine: the file's grid of base and owners, the
-    /// grid stamped at the pieces' current places at each scene change, and its mask of voxels that hold anything.
+    /// The fine grid that the near-field and shadow rays walk, from --fine: the file's grid of base, owners and
+    /// emitting voxels, the grid stamped at the pieces' current places, and its mask of blocks that hold anything.
     /// The frame stamps it itself when a piece has moved, not the scene change, which runs behind the encoder and
-    /// would leave the contact shadows a few frames behind the meshes. fineShift is what it was last stamped with.
+    /// would leave the shadows a few frames behind the meshes. fineShift is what it was last stamped with.
     var fineSource: MTLTexture?, fineGrid: MTLTexture?, fineMask: MTLTexture?
     var fineShift: [SIMD4<Int32>] = []
     let stampFinePipeline: MTLComputePipelineState, maskFinePipeline: MTLComputePipelineState
@@ -313,6 +314,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// reference.small_lights on the CPU, for a far-field model, whose lighting samples them directly:
     /// groups of touching emissive voxels, 26-connected, whose bounding box's longest side is at most 3n/32 voxels.
     /// Their faces that border an empty voxel go to facesBuffer, and their voxels to smallMask.
+    /// With the fine grid, every face that borders a voxel outside the light goes in. A lamp's shade can fill
+    /// the room voxels around its bulb, which would leave only the faces facing out of the shade's opening, and
+    /// the inside of the shade dark. On the fine grid there is air between the two, and the fine shadow rays
+    /// decide what each face lights.
     func findSmallLights() {
         let n = scene.n, (emission, albedo) = scene.voxelize()
         let lit = emission.map { $0.x + $0.y + $0.z > 0 }
@@ -343,7 +348,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                     var d = SIMD3<Int>.zero
                     d[axis] = sign
                     let w = v &+ d
-                    guard all(w .>= 0), all(w .< n), albedo[index(w)].w == 0 else { continue }
+                    guard all(w .>= 0), all(w .< n), fineSource == nil ? albedo[index(w)].w == 0 : group[index(w)] != start else { continue }
                     let c = SIMD3<Float>(v) + 0.5 + 0.5 * SIMD3<Float>(d)
                     faces += [c.x, c.y, c.z, Float(d.x), Float(d.y), Float(d.z), e.x, e.y, e.z]
                 } }
@@ -486,8 +491,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             irradiance = device.makeTexture(descriptor: d)!
             nearTex = device.makeTexture(descriptor: d)!
             directTex = device.makeTexture(descriptor: d)!
+            let pair = [device.makeTexture(descriptor: d)!, device.makeTexture(descriptor: d)!]
             d.pixelFormat = .rg32Float
-            denoiseTex = [device.makeTexture(descriptor: d)!, device.makeTexture(descriptor: d)!]
+            denoiseTex = [device.makeTexture(descriptor: d)!, device.makeTexture(descriptor: d)!] + pair
         }
         let gp = MTLRenderPassDescriptor()
         for i in 0..<3 {
@@ -520,9 +526,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.drawPrimitives(type: .triangle, vertexStart: d.first, vertexCount: d.count)
         }
         enc.endEncoding()
-        if lit && u.contact == 1, let src = fineSource, let fine = fineGrid, let mask = fineMask {
+        if lit && (u.far == 1 || u.contact == 1), let src = fineSource, let fine = fineGrid, let mask = fineMask {
             // The fine grid with each piece moved by as much as its box, then its mask, in the frame's own
-            // command buffer, so the contact rays move with the meshes. About 1.5 ms, on frames where a piece moved.
+            // command buffer, so the near-field and shadow rays move with the meshes. About 1.5 ms, on frames where a piece moved.
             var k = Int32(src.width / scene.n), count = Int32(scene.boxes.count)
             var shift = scene.boxes.indices.map { SIMD4<Int32>((scene.boxes[$0].lo &- scene.origins[$0]) &* k, 0) }
             if shift != fineShift {
@@ -549,15 +555,18 @@ final class Renderer: NSObject, MTKViewDelegate {
             t.setComputePipelineState(tracePipeline)
             t.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
             t.setBuffer(facesBuffer ?? device.makeBuffer(length: 36), offset: 0, index: 1)
-            t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask ?? albedo, nearTex, directTex, fineGrid ?? albedo, fineMask ?? albedo], range: 0..<9)
+            t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask ?? albedo, nearTex, directTex, fineGrid ?? albedo, fineMask ?? albedo, fineSource ?? albedo], range: 0..<10)
             t.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
             if denoise {
                 t.setComputePipelineState(denoisePipeline)
                 t.setTextures([gbuffer[0], gbuffer[1], nearTex], range: 0..<3)
+                t.setTexture(directTex, index: 5)
                 for (i, var step) in [1, 2, 4, 8].map(Int32.init).enumerated() {
                     t.setBytes(&step, length: 4, index: 1)
                     t.setTexture(denoiseTex[(i + 1) % 2], index: 3)
                     t.setTexture(denoiseTex[i % 2], index: 4)
+                    t.setTexture(denoiseTex[2 + (i + 1) % 2], index: 6)
+                    t.setTexture(denoiseTex[2 + i % 2], index: 7)
                     t.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
                 }
             }

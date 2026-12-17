@@ -17,7 +17,7 @@ struct Uniforms {
     int faces;                      // the small lights' faces in the faces buffer
     int seed;
     int contact;                    // 1 to darken a full model's irradiance by its contact rays' visibility, the trial
-    int fine; int pad[3];           // fine voxels per voxel in the contact rays' grid, or 0 to use the room's own
+    int fine; int pad[3];           // fine voxels per voxel in the rays' fine grid, or 0 to use the room's own
     float4 sel;                     // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
 };
 
@@ -169,6 +169,112 @@ float4 nearField(float3 o, float3 nr, int K, thread uint& st, texture3d<float> a
     return float4(emit * M_PI_F / float(K), escaped / float(K));
 }
 
+// The fine grid keeps 2 x 2 x 2 fine voxels per byte, one bit each, so the rays read 16 MB instead of 128 MB at 512^3.
+uint fineBit(int3 i) { return uint((i.x & 1) | (i.y & 1) << 1 | (i.z & 1) << 2); }
+bool fineAt(texture3d<uint> fine, int3 i) { return (fine.read(uint3(i >> 1)).r >> fineBit(i)) & 1; }
+
+// first_hit on the fine occupancy grid: the first opaque fine voxel along a ray from a out to len, both in fine
+// voxel units, or x = -1 when the ray gets out. As in first_hit, the start voxel is not tested: each step enters
+// a voxel, then tests it. mask marks the blocks of fine voxels that hold anything. A ray crosses an empty block
+// in one step instead of walking its fine voxels, which is most of the walk on open floor and walls.
+int3 fineHit(float3 a, float3 d, float len, texture3d<uint> fine, texture3d<uint> mask) {
+    int nf = 2 * int(fine.get_width()), B = nf / int(mask.get_width());  // B: fine voxels per mask block, each way
+    d = select(d, float3(1e-7), abs(d) < 1e-7);  // no zero components, so the slab times stay finite
+    int3 i = int3(floor(a)), step = int3(sign(d));
+    float3 inv = 1 / d, out = float3(step > 0);
+    for (int q = 0; q < 3 * int(len) + 3; q++) {
+        float3 tn = (float3(i) + out - a) * inv;
+        int ax = (tn.x <= tn.y && tn.x <= tn.z) ? 0 : (tn.y <= tn.z ? 1 : 2);
+        float tt = tn[ax];
+        i[ax] += step[ax];
+        if (tt >= len || any(i < 0) || any(i >= nf)) break;
+        int3 c = i / B;
+        if (mask.read(uint3(c)).r == 0) {
+            // An empty block: go straight to the fine voxel where the ray leaves it, on its far face.
+            float3 tc = (float3(c * B) + out * float(B) - a) * inv;
+            int cx = (tc.x <= tc.y && tc.x <= tc.z) ? 0 : (tc.y <= tc.z ? 1 : 2);
+            i = clamp(int3(floor(a + d * tc[cx])), c * B, c * B + B - 1);
+            i[cx] = c[cx] * B + (step[cx] > 0 ? B - 1 : 0);
+            continue;
+        }
+        if (fineAt(fine, i)) return i;
+    }
+    return int3(-1);
+}
+
+// The near-field rays of reference.mesh_picture, on the fine occupancy grid: K cosine rays from the mesh point
+// itself, starting 1.5 fine voxels out along the normal, which clears the fine voxels of the point's own surface,
+// out to INTERVAL0 = 4 voxels. k is fine voxels per voxel. Returns the irradiance from the hits' own emission in
+// xyz, small lights left out, as nearField does, and the share of rays that got out in w.
+// src is living_room.py --fine's grid, whose bit 7 marks the fine voxels that emit. Such a voxel takes the light
+// of its own room voxel, or else of the brightest emitting room voxel around it: a mesh's fine voxels can reach
+// into room voxels the coarse pass left empty.
+// shortcut: src is read where the ray hit, unmoved, so a moved piece's own emission stays behind. No piece of the
+// living room emits; read it through the piece's shift if one ever does.
+float3 fineEmission(int3 hit, int k, texture3d<uint> src, texture3d<float> emission, texture3d<float> small) {
+    int n = int(emission.get_width());
+    int3 c = clamp(hit / k, 0, n - 1);
+    if (small.read(uint3(c)).r > 0.5 || (src.read(uint3(hit)).r & 128) == 0) return 0;
+    float3 own = emission.read(uint3(c)).rgb, best = own;
+    if (any(own > 0)) return own;
+    for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        int3 v = c + int3(x, y, z);
+        if (any(v < 0) || any(v >= n) || small.read(uint3(v)).r > 0.5) continue;
+        float3 e = emission.read(uint3(v)).rgb;
+        if (e.x + e.y + e.z > best.x + best.y + best.z) best = e;
+    }
+    return best;
+}
+
+float4 fineNear(float3 o, float3 nr, int K, thread uint& st, texture3d<uint> fine, texture3d<uint> mask, int k,
+                texture3d<uint> src, texture3d<float> emission, texture3d<float> small) {
+    float3 a = (o + 1.5 / float(k) * nr) * float(k);
+    float3 t = normalize(cross(nr, abs(nr.x) < 0.9 ? float3(1, 0, 0) : float3(0, 1, 0)));
+    float3 b = cross(nr, t);
+    int s = int(sqrt(float(K)) + 0.5);
+    float turn = rand01(st), escaped = 0;
+    float3 emit = 0;
+    for (int j = 0; j < K; j++) {
+        float u1 = (float(j / s) + rand01(st)) / float(s);
+        float phi = 2 * M_PI_F * ((float(j % s) + rand01(st)) / float(s) + turn);
+        float r = sqrt(u1);
+        float3 d = r * cos(phi) * t + r * sin(phi) * b + sqrt(max(1 - u1, 0.0)) * nr;
+        int3 hit = fineHit(a, d, 4.0 * float(k), fine, mask);
+        if (hit.x < 0) escaped += 1;
+        else emit += fineEmission(hit, k, src, emission, small);
+    }
+    return float4(emit * M_PI_F / float(K), escaped / float(K));
+}
+
+// The room's own grid, for directLight: rays start just off the snapped point and walk the room's voxels.
+struct CoarseGrid {
+    texture3d<float> albedo;
+    int n;
+    float start = 1e-3;
+    bool blocked(float3 x, float3 d, float len) const {
+        int3 i = int3(floor(x)), step = int3(sign(d));
+        step = select(step, int3(1), step == 0);
+        float3 tmax = (float3(i) + float3(step > 0) - x) / d, tdelta = 1 / abs(d);
+        for (int q = 0; q < 3 * n; q++) {
+            int ax = (tmax.x <= tmax.y && tmax.x <= tmax.z) ? 0 : (tmax.y <= tmax.z ? 1 : 2);
+            float tt = tmax[ax];
+            i[ax] += step[ax];
+            tmax[ax] += tdelta[ax];
+            if (tt >= len || any(i < 0) || any(i >= n)) return false;
+            if (albedo.read(uint3(i)).a > 0.5) return true;
+        }
+        return false;
+    }
+};
+
+// The fine grid, for directLight: rays start from the mesh point 1.5 fine voxels out, as fineNear's do.
+struct FineGrid {
+    texture3d<uint> fine, mask;
+    int k;
+    float start;
+    bool blocked(float3 x, float3 d, float len) const { return fineHit(x * float(k), d, len * float(k), fine, mask).x >= 0; }
+};
+
 // reference.DIRECT_METAL's sampling weight of one face, for a point with a normal.
 float faceWeight(float3 x, float3 nx, float3 c, float3 fn, float lum, float floor_w) {
     float3 d = c - x;
@@ -182,16 +288,20 @@ float3 faceAt(device const float* f, int j, int k) { return float3(f[9 * j + 3 *
 
 // reference.direct_light: S shadow rays to the small lights' faces, picked in proportion to their unshadowed
 // light by S strata of one walk over the faces. faces holds center, normal and radiance per face, 9 floats.
-float3 directLight(float3 o, float3 nx, device const float* faces, int F, int S, thread uint& st,
-                   texture3d<float> albedo, int n) {
+// grid is the grid the shadow rays walk: CoarseGrid or FineGrid, below. It also says how far out along the normal
+// they start.
+// Also returns, in w, the variance of the mean luminance of the S rays' light, as direct_light does, for the denoiser.
+template <typename Grid>
+float4 directLight(float3 o, float3 nx, device const float* faces, int F, int S, thread uint& st, Grid grid) {
     if (F == 0 || S == 0) return 0;
-    float3 x = o + 1e-3 * nx;
+    float3 x = o + grid.start * nx;
     float sum = 0;
     for (int j = 0; j < F; j++) { float3 L = faceAt(faces, j, 2); sum += faceWeight(x, nx, faceAt(faces, j, 0), faceAt(faces, j, 1), (L.x + L.y + L.z) / 3, 0); }
     float floor_w = 1e-3f * max(sum / float(F), 1e-12f), total = 0;
     for (int j = 0; j < F; j++) { float3 L = faceAt(faces, j, 2); total += faceWeight(x, nx, faceAt(faces, j, 0), faceAt(faces, j, 1), (L.x + L.y + L.z) / 3, floor_w); }
     if (total <= 0) return 0;
     float3 acc = 0;
+    float lsum = 0, lsq = 0;
     int j = 0;
     float3 L0 = faceAt(faces, 0, 2);
     float wj = faceWeight(x, nx, faceAt(faces, 0, 0), faceAt(faces, 0, 1), (L0.x + L0.y + L0.z) / 3, floor_w), cdf = wj;
@@ -212,69 +322,13 @@ float3 directLight(float3 o, float3 nx, device const float* faces, int F, int S,
         float w = max(dot(d, nx), 0.0) * max(-dot(d, fn), 0.0) / (r * r) / max(wj / total, 1e-30f);
         if (w <= 0) continue;
         // The shadow ray stops just short of the face, so only something in between can block it.
-        int3 i = int3(floor(x)), step = int3(sign(d));
-        step = select(step, int3(1), step == 0);
-        float3 tmax = (float3(i) + float3(step > 0) - x) / d, tdelta = 1 / abs(d);
-        float len = r - 1e-3;
-        for (int q = 0; q < 3 * n; q++) {
-            int ax = (tmax.x <= tmax.y && tmax.x <= tmax.z) ? 0 : (tmax.y <= tmax.z ? 1 : 2);
-            float tt = tmax[ax];
-            i[ax] += step[ax];
-            tmax[ax] += tdelta[ax];
-            if (tt >= len || any(i < 0) || any(i >= n)) break;
-            if (albedo.read(uint3(i)).a > 0.5) { w = 0; break; }
-        }
-        acc += w * faceAt(faces, j, 2);
+        if (grid.blocked(x, d, r - 1e-3)) continue;
+        float3 L = w * faceAt(faces, j, 2);
+        float l = (L.x + L.y + L.z) / 3;
+        acc += L; lsum += l; lsq += l * l;
     }
-    return acc / float(S);
-}
-
-// The fine grid keeps 2 x 2 x 2 fine voxels per byte, one bit each, so the rays read 16 MB instead of 128 MB at 512^3.
-uint fineBit(int3 i) { return uint((i.x & 1) | (i.y & 1) << 1 | (i.z & 1) << 2); }
-bool fineAt(texture3d<uint> fine, int3 i) { return (fine.read(uint3(i >> 1)).r >> fineBit(i)) & 1; }
-
-// The contact rays of reference.mesh_picture, on the fine occupancy grid: K cosine rays from the mesh point
-// itself, starting 1.5 fine voxels out along the normal, out to INTERVAL0 = 4 voxels. Returns the share that get
-// out, which the cosine-weighted rays make the cosine-weighted visibility. k is fine voxels per voxel.
-// mask marks the blocks of fine voxels that hold anything. A ray crosses an empty block in one step instead of
-// walking its fine voxels, which is most of the walk on open floor and walls.
-float contactVisibility(float3 o, float3 nr, int K, thread uint& st, texture3d<uint> fine, texture3d<uint> mask, int k) {
-    int nf = 2 * int(fine.get_width()), B = nf / int(mask.get_width());  // B: fine voxels per mask block, each way
-    float3 a = (o + 1.5 / float(k) * nr) * float(k);
-    float3 t = normalize(cross(nr, abs(nr.x) < 0.9 ? float3(1, 0, 0) : float3(0, 1, 0)));
-    float3 b = cross(nr, t);
-    int s = int(sqrt(float(K)) + 0.5);
-    float turn = rand01(st), escaped = 0, len = 4.0 * float(k);
-    for (int j = 0; j < K; j++) {
-        float u1 = (float(j / s) + rand01(st)) / float(s);
-        float phi = 2 * M_PI_F * ((float(j % s) + rand01(st)) / float(s) + turn);
-        float r = sqrt(u1);
-        float3 d = r * cos(phi) * t + r * sin(phi) * b + sqrt(max(1 - u1, 0.0)) * nr;
-        d = select(d, float3(1e-7), abs(d) < 1e-7);  // no zero components, so the slab times stay finite
-        int3 i = int3(floor(a)), step = int3(sign(d));
-        float3 inv = 1 / d, out = float3(step > 0);
-        bool blocked = false;
-        // As in first_hit, the start voxel is not tested: each step enters a voxel, then tests it.
-        for (int q = 0; q < 3 * int(len) + 3; q++) {
-            float3 tn = (float3(i) + out - a) * inv;
-            int ax = (tn.x <= tn.y && tn.x <= tn.z) ? 0 : (tn.y <= tn.z ? 1 : 2);
-            float tt = tn[ax];
-            i[ax] += step[ax];
-            if (tt >= len || any(i < 0) || any(i >= nf)) break;
-            int3 c = i / B;
-            if (mask.read(uint3(c)).r == 0) {
-                // An empty block: go straight to the fine voxel where the ray leaves it, on its far face.
-                float3 tc = (float3(c * B) + out * float(B) - a) * inv;
-                int cx = (tc.x <= tc.y && tc.x <= tc.z) ? 0 : (tc.y <= tc.z ? 1 : 2);
-                i = clamp(int3(floor(a + d * tc[cx])), c * B, c * B + B - 1);
-                i[cx] = c[cx] * B + (step[cx] > 0 ? B - 1 : 0);
-                continue;
-            }
-            if (fineAt(fine, i)) { blocked = true; break; }
-        }
-        escaped += blocked ? 0 : 1;
-    }
-    return escaped / float(K);
+    float m = lsum / float(S);
+    return float4(acc / float(S), S > 1 ? max(lsq - float(S) * m * m, 0.0) / float(S - 1) / float(S) : 0);
 }
 
 // train_decoder.compose: the traced parts plus the model's two fields, weighted by the share of rays that got out.
@@ -302,8 +356,8 @@ struct VOut { float4 pos [[position]]; float2 uv; };
 struct GpuBox { float4 lo, hi, albedo, emission; int4 sprite; };
 struct StampArgs { uint n, count, writeInput, hasBase; float scale; float4 wall, floor, ceiling; };
 
-// The contact rays' fine grid at the pieces' current places. src is living_room.py --fine's grid: bit 0 where the
-// base is opaque, and above it the piece that owns the voxel. A fine voxel is opaque if the base is, or if piece i,
+// The rays' fine grid at the pieces' current places. src is living_room.py --fine's grid: bit 0 where the
+// base is opaque, bits 1 to 6 the piece that owns the voxel, and bit 7 where it emits. A fine voxel is opaque if the base is, or if piece i,
 // moved by shift[i] fine voxels, has a voxel of its own there. Each thread writes one byte: 2 x 2 x 2 fine voxels.
 kernel void stampFine(constant int4* shift [[buffer(0)]], constant int& count [[buffer(1)]],
                       texture3d<uint> src [[texture(0)]], texture3d<uint, access::write> fine [[texture(1)]],
@@ -317,14 +371,14 @@ kernel void stampFine(constant int4* shift [[buffer(0)]], constant int& count [[
         for (int i = 0; i < count && occ == 0; i++) {
             int3 h = f - shift[i].xyz;
             if (any(h < 0) || any(h >= nf)) continue;
-            if ((src.read(uint3(h)).r >> 1) == uint(i + 1)) occ = 1;
+            if (((src.read(uint3(h)).r >> 1) & 63) == uint(i + 1)) occ = 1;
         }
         bits |= occ << o;
     }
     fine.write(bits, g);
 }
 
-// The contact rays' skip mask: 1 for a block whose fine voxels hold anything. k is the block's size in the
+// The fine grid's skip mask: 1 for a block whose fine voxels hold anything. k is the block's size in the
 // packed grid's bytes, half its size in fine voxels.
 kernel void maskFine(constant int& k [[buffer(0)]], texture3d<uint> fine [[texture(0)]],
                      texture3d<uint, access::write> mask [[texture(1)]], uint3 c [[thread_position_in_grid]]) {
@@ -608,13 +662,13 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
 
 // A far-field model's traced parts for every mesh pixel, before the decoder: the near-field rays into nearTex,
 // as the hits' emission and the share of rays that got out, and the small lights' light into directTex.
-// They start from the point snapped onto its voxel face, and use the mesh's own normal.
+// They use the mesh's own normal. The model itself still reads its features at the point snapped onto its voxel face.
 kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* faces [[buffer(1)]],
                       texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
                       texture3d<float> albedo [[texture(2)]], texture3d<float> emission [[texture(3)]],
                       texture3d<float> small [[texture(4)]], texture2d<float, access::write> nearTex [[texture(5)]],
                       texture2d<float, access::write> directTex [[texture(6)]], texture3d<uint> fine [[texture(7)]],
-                      texture3d<uint> fineMask [[texture(8)]],
+                      texture3d<uint> fineMask [[texture(8)]], texture3d<uint> fineSource [[texture(9)]],
                       uint2 px [[thread_position_in_grid]]) {
     if (px.x >= nearTex.get_width() || px.y >= nearTex.get_height()) return;
     float4 P = gpos.read(px), N = gnrm.read(px);
@@ -622,17 +676,20 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
     float3 axis, nr = normalize(N.xyz);
     float3 q = snapToFace(P.xyz + 0.5 * N.xyz, nr, albedo, int(u.n), axis);
     uint st = pcg(px.x + 8192 * px.y + pcg(uint(u.seed)));
+    // On the fine grid the rays start from the mesh point itself, as mesh_picture's do, and follow the pieces'
+    // fine shapes. Without one they start from the snapped point on the room's own grid, so shadows are voxel-shaped.
+    float4 near = u.fine > 0 ? fineNear(P.xyz, nr, u.rays, st, fine, fineMask, u.fine, fineSource, emission, small)
+                             : nearField(q, nr, u.rays, st, albedo, emission, small, int(u.n));
     if (!u.far) {
-        // The contact trial for a full model, which already learned the near field's light: only the visibility,
-        // from the fine grid when there is one, as mesh_picture traces, or else from the room's own grid.
-        float V = u.fine > 0 ? contactVisibility(P.xyz, nr, u.rays, st, fine, fineMask, u.fine)
-                             : nearField(q, nr, u.rays, st, albedo, emission, small, int(u.n)).w;
-        nearTex.write(float4(0, 0, 0, V), px);
+        // The contact trial for a full model, which already learned the near field's light: only the visibility.
+        nearTex.write(float4(0, 0, 0, near.w), px);
         directTex.write(0, px);
         return;
     }
-    nearTex.write(nearField(q, nr, u.rays, st, albedo, emission, small, int(u.n)), px);
-    directTex.write(float4(directLight(q, nr, faces, u.faces, u.directRays, st, albedo, int(u.n)), 0), px);
+    nearTex.write(near, px);
+    float4 direct = u.fine > 0 ? directLight(P.xyz, nr, faces, u.faces, u.directRays, st, FineGrid{fine, fineMask, u.fine, 1.5 / float(u.fine)})
+                               : directLight(q, nr, faces, u.faces, u.directRays, st, CoarseGrid{albedo, int(u.n)});
+    directTex.write(direct, px);
 }
 
 // One pass of reference.denoise's edge-aware a-trous filter, on the traced visibility V alone (nearTex.w).
@@ -640,8 +697,9 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
 // the binomial noise of K rays; the passes in between ping-pong (V, variance) through src and dst; the last
 // writes V back into nearTex. A neighbor counts less when its normal turns, when it is off this pixel's tangent
 // plane, or when its V differs by more than the two pixels' combined noise, which keeps contact shadows sharp.
-// shortcut: in far mode the near hits' emission (nearTex.xyz) and the direct light stay unfiltered; filter them
-// too if their noise shows once a far-field model is trained.
+// In far mode the same passes also filter the small lights' light (directTex), with its own luminance weight and
+// its own ray variance, through a second ping-pong pair.
+// shortcut: the near hits' emission (nearTex.xyz) stays unfiltered; filter it too if its noise shows.
 // The denoiser's visibility and its variance at a pixel. Half a ray each way keeps the variance above 0 where
 // every ray agreed, so those pixels still smooth with their neighbors.
 float2 visibilityAt(uint2 q, int step, float K, texture2d<float, access::read_write> nearTex, texture2d<float> src) {
@@ -650,36 +708,56 @@ float2 visibilityAt(uint2 q, int step, float K, texture2d<float, access::read_wr
     return float2(v, b * (1 - b) / K);
 }
 
+// The direct light and its variance at a pixel, from directTex on the first pass, then from the ping-pong pair.
+float4 directAt(uint2 q, int step, texture2d<float, access::read_write> directTex, texture2d<float> src) {
+    return step > 1 ? src.read(q) : directTex.read(q);
+}
+
 kernel void denoiseNear(constant Uniforms& u [[buffer(0)]], constant int& step [[buffer(1)]],
                         texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
                         texture2d<float, access::read_write> nearTex [[texture(2)]], texture2d<float> src [[texture(3)]],
-                        texture2d<float, access::write> dst [[texture(4)]], uint2 px [[thread_position_in_grid]]) {
+                        texture2d<float, access::write> dst [[texture(4)]],
+                        texture2d<float, access::read_write> directTex [[texture(5)]], texture2d<float> dsrc [[texture(6)]],
+                        texture2d<float, access::write> ddst [[texture(7)]], uint2 px [[thread_position_in_grid]]) {
     int W = nearTex.get_width(), H = nearTex.get_height();
     if (int(px.x) >= W || int(px.y) >= H) return;
     float4 P = gpos.read(px);
-    if (P.w != 1) { if (step < 8) dst.write(0, px); return; }
+    if (P.w != 1) { if (step < 8) { dst.write(0, px); ddst.write(0, px); } return; }
     float3 p = P.xyz, n = normalize(gnrm.read(px).xyz);
     float K = float(u.rays);
     float2 c = visibilityAt(px, step, K, nearTex, src);
+    float4 dc = u.far ? directAt(px, step, directTex, dsrc) : 0;
+    float lc = (dc.x + dc.y + dc.z) / 3;
     // The size of one pixel at this distance, for the camera's vertical field of view.
     float foot = max(length(p - u.eye) * 2 * u.tanHalfFov / float(H), 1e-6);
     const float h[5] = {1.0 / 16, 1.0 / 4, 3.0 / 8, 1.0 / 4, 1.0 / 16};
-    float acc = 0, vacc = 0, wsum = 0;
+    float acc = 0, vacc = 0, wsum = 0, dvacc = 0, dwsum = 0;
+    float3 dacc = 0;
     for (int a = 0; a < 5; a++) for (int b = 0; b < 5; b++) {
         int2 q = int2(px) + int2(b - 2, a - 2) * step;
         if (any(q < 0) || q.x >= W || q.y >= H) continue;
         float4 Pq = gpos.read(uint2(q));
         if (Pq.w != 1) continue;
         float2 o = visibilityAt(uint2(q), step, K, nearTex, src);
-        float w = h[a] * h[b] * pow(max(dot(n, normalize(gnrm.read(uint2(q)).xyz)), 0.0), 64.0);
-        w *= exp(-abs(dot(Pq.xyz - p, n)) / foot);
-        w *= exp(-abs(o.x - c.x) / (sqrt(c.y + o.y) + 1e-6));
+        float g = h[a] * h[b] * pow(max(dot(n, normalize(gnrm.read(uint2(q)).xyz)), 0.0), 64.0);
+        g *= exp(-abs(dot(Pq.xyz - p, n)) / foot);
+        float w = g * exp(-abs(o.x - c.x) / (sqrt(c.y + o.y) + 1e-6));
         acc += w * o.x; vacc += w * w * o.y; wsum += w;
+        if (u.far) {
+            float4 dq = directAt(uint2(q), step, directTex, dsrc);
+            float wd = g * exp(-abs((dq.x + dq.y + dq.z) / 3 - lc) / (sqrt(dc.w + dq.w) + 1e-6));
+            dacc += wd * dq.rgb; dvacc += wd * wd * dq.w; dwsum += wd;
+        }
     }
     wsum = max(wsum, 1e-12);
     float2 r = float2(acc / wsum, vacc / (wsum * wsum));
-    if (step < 8) dst.write(float4(r, 0, 0), px);
-    else nearTex.write(float4(nearTex.read(px).xyz, r.x), px);
+    dwsum = max(dwsum, 1e-12);
+    float4 rd = float4(dacc / dwsum, dvacc / (dwsum * dwsum));
+    if (step < 8) { dst.write(float4(r, 0, 0), px); ddst.write(rd, px); }
+    else {
+        nearTex.write(float4(nearTex.read(px).xyz, r.x), px);
+        if (u.far) directTex.write(rd, px);
+    }
 }
 
 fragment float4 shadeMesh(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]],
@@ -771,7 +849,7 @@ fragment float4 shade(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]], 
             // The traced parts, from the face point itself, which is where training's points sit.
             uint st = pcg(uint(in.pos.x) + 8192 * uint(in.pos.y) + pcg(uint(u.seed)));
             near = nearField(p, h.normal, u.rays, st, albedo, emission, small, int(u.n));
-            direct = directLight(p, h.normal, faces, u.faces, u.directRays, st, albedo, int(u.n));
+            direct = directLight(p, h.normal, faces, u.faces, u.directRays, st, CoarseGrid{albedo, int(u.n)}).rgb;
             E = composeFar(near, direct, E, float3(out[3], out[4], out[5]));
         }
     }

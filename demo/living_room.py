@@ -9,8 +9,9 @@ The app's contact rays trace a fine grid of the same room, which must follow the
 
     blender -b out/living_room/living_room_voxels.blend --python demo/living_room.py -- 512 out/demo/living_room_fine.bin --fine
 
-That writes one byte per fine voxel, x fastest: bit 0 is set where the base room is opaque, and the bits above
-hold the piece that owns the voxel (1 + its index in PIECES), or 0. The app stamps each piece in at its moved place.
+That writes one byte per fine voxel, x fastest: bit 0 is set where the base room is opaque, bits 1 to 6 hold the
+piece that owns the voxel (1 + its index in PIECES), or 0, and bit 7 is set where the voxel emits. The app stamps
+each piece in at its moved place, and gives an emitting fine voxel the light of the emitting room voxel nearest it.
 
 It writes <prefix>.bin and <prefix>.json:
   - The base grid is the room with every movable piece left out: its emission, then its albedo, each n^3 float32
@@ -102,19 +103,25 @@ def voxelize(n):
 
 
 def fine(n):
-    """voxelize's pass at a fine size, keeping only what the contact rays need: where the base is opaque, and
-    which piece wrote each voxel last. Only booleans and bytes, so 512^3 fits in memory."""
+    """voxelize's pass at a fine size, keeping only what the near-field rays need: where the base is opaque, which
+    piece wrote each voxel last, and which voxels emit. Only booleans and bytes, so 512^3 fits in memory.
+    The emission itself stays on the room's grid. A mesh's fine voxels often reach into room voxels that the
+    coarse pass left empty, like the sky panel's face, so the app can't tell from the room's grid alone which
+    fine voxels glow."""
     h = float(bpy.context.scene["lf_domain"]) / n
     base = np.ones((n, n, n), bool)
     owner = np.zeros((n, n, n), np.uint8)
+    emits = np.zeros((n, n, n), bool)
+    assert len(PIECES) < 64, "a piece's number must fit in bits 1 to 6"
     for obj in sorted((o for o in bpy.data.objects if voxelized(o)), key=lambda o: ORDER[o["lf_kind"]]):
         m = (shell_mask if obj["lf_kind"] == "shell" else inside_mask)(obj, n, h)
         solid, p = obj["lf_kind"] != "air", piece_of(obj)
         # A later object overwrites a voxel, as in voxelize: a piece takes it, and air or the base frees it.
         owner[m] = p if solid else 0
+        emits[m] = solid and any(obj["lf_emit"])
         if p == 0:
             base[m] = solid
-    code = base.astype(np.uint8) | (owner << 1)
+    code = base.astype(np.uint8) | (owner << 1) | (emits.astype(np.uint8) << 7)
     return np.ascontiguousarray(code.swapaxes(1, 2).transpose(2, 1, 0))
 
 
@@ -229,7 +236,7 @@ if __name__ == "__main__":
     if "--fine" in args:
         code = fine(n)
         code.tofile(prefix)
-        print(f"saved {prefix}, {n}^3: {(code & 1).mean():.3f} base, {(code > 1).mean():.4f} pieces")
+        print(f"saved {prefix}, {n}^3: {(code & 1).mean():.3f} base, {(((code >> 1) & 63) > 0).mean():.4f} pieces, {(code >> 7).mean():.4f} emitting")
         sys.exit(0)
     (sigma, albedo, emission, owner, b_sigma, b_albedo, b_emission), eye = voxelize(n)
     ref = np.load("explainer/scenes/living_room_64.npz") if n == 64 else None

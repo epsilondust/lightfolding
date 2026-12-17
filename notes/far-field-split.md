@@ -133,7 +133,7 @@ So I changed no training queries. The smallest change that closes the traced par
 
 ## Limits
 
-- **Coarse rays.** The app traces on the 64³ grid, the same one training's teacher uses, not `mesh_picture`'s 512³ grid. Shadows are therefore voxel-shaped, and steps show along some wall edges. A fine grid would need fine sprites for the movable pieces.
+- **Coarse rays.** Without `--fine`, the app traces on the 64³ grid, the same one training's teacher uses, not `mesh_picture`'s 512³ grid. Shadows are then voxel-shaped, and steps show along some wall edges. With `--fine`, the far path traces on the fine grid. See "The far path on the fine grid" at the end.
 - **Tilted normals.** A tilted mesh normal sends some near rays into the wall's own voxels below the face plane, which darkens V a little. That's 9% of pixels.
 - **Not timed.** `findSmallLights` runs on the CPU at every scene change. It's outside the timed scene change, and I didn't time it.
 - **Joint-only commands.** `compare`, `contact` and `color_line` still assume a full-target model.
@@ -348,3 +348,64 @@ These time only the PyTorch decoder, not the trace. The MLP does 18,480 FLOPs pe
 The split works as designed on the rooms the model was trained near. It is the best model on every held-out tier and on the hero room, and its error no longer grows in enclosed places.
 
 The open faults are Cornell, which got much worse, and the living room, which is still 30–45% too bright. Both are rooms unlike the training mix. The next step is to look at F and B themselves on those two rooms, to see which field overshoots. None of these numbers were measured at the app's 16 rays.
+
+## The far path on the fine grid (Dec 16)
+
+The user ran the trained far model in the app, and its shadows were voxel-shaped. The far path still traced its parts on the 64³ grid, from the snapped point. Only the contact trial used the fine grid.
+
+### What changed
+
+- **Near field.** With `--fine`, the far path's near-field rays are `mesh_picture`'s. They start from the mesh point itself, 1.5 fine voxels out along the smooth normal, and go out to 4 voxels on the 512³ grid. One walk, `fineHit`, now serves both the contact trial and the far path, with the same empty-space skipping.
+- **Shadow rays.** The shadow rays to the small lights walk the same fine grid, from the same start. `directLight` takes the grid it walks as a parameter, so the voxel path keeps its coarse rays.
+- **Stamping.** The fine grid is stamped in the frame for the far path too, so the near-field and shadow rays follow moved pieces.
+- **Denoiser.** The same à-trous passes now also filter the small lights' light in far mode. They use its own luminance weight, and its own variance, which `directLight` returns. The near hits' emission stays unfiltered.
+- **Model inputs unchanged.** The model itself still reads its features at the snapped point. That is where training's points sit.
+- **Fallback.** Without a fine grid, everything stays on the 64³ grid as before.
+
+### The near hits' emission on the fine grid
+
+The first version gave a fine hit the emission of the room voxel it lies in. Both the app and PyTorch then found no emission at all. The cause is the sky panel. Its fine voxels reach 3/8 of a voxel into room voxels that the 64³ pass left empty, so the lookup misses the glowing face.
+
+Copying the room grid's materials down to the fine voxels is too lossy in general. Scored against occupancy.py's true per-fine-voxel palette, only 7% of the emitting fine surface voxels got any emission from their own room voxel. Taking the nearest solid neighbor raised that to only 20%.
+
+So `living_room.py --fine` now sets bit 7 on the fine voxels of emitting objects. The piece numbers move to bits 1 to 6. The file is otherwise unchanged, bit for bit. In the app, an emitting fine voxel takes its own room voxel's light. If that voxel has none, it takes the brightest emitting room voxel around it. Small lights are left out, as before, since their light comes in through the shadow rays.
+
+### The lamp shade
+
+Its inside rendered dark in the far model, while the full model lights it warm. The suspicion was that the shade's own voxels block the bulb's shadow rays. That is not what happens: no shadow ray reached the inside at all.
+
+The bulb is 2 × 2 × 2 room voxels, and on the 64³ grid the shade's voxels touch it on every side except the bottom. `findSmallLights` keeps only the faces that border an empty voxel, which leaves the 4 downward faces. A point inside the shade, above the bulb's bottom, sits behind all 4 faces, so its direct light is 0.
+
+On the fine grid there is air between the bulb and the shade. So with `--fine`, the face list keeps every face that borders a voxel outside the light, 24 for the bulb. The fine shadow rays then decide what each face lights. The coarse path keeps the old rule, since there the neighbor really is solid.
+
+### Checks
+
+From the app's 510,495 mesh pixels, at 256 rays and without the denoiser, against PyTorch's `NearField` and `direct_light` on the same fine grid. The PyTorch side codes each fine voxel with the emission the app's rule gives it, and uses the same 24 faces. The two draw different random rays.
+
+| Part | Rel L1 | Brightness or means |
+|---|---|---|
+| Near hits' emission | 0.036 | 1.0006 |
+| Small lights' light | 0.040 | 1.0003 |
+| Share of rays that get out, V | | 0.5741 against 0.5741, mean absolute difference 0.0043 |
+
+`export.py check` with model_far, on the app's own traced parts at 16 rays: rel L1 0.0006, brightness 0.9999.
+
+### Pictures
+
+- `out/demo/living_room_far_coarse.png`: before, on the 64³ grid. The shadows are stair-stepped on the back wall and the rug.
+- `out/demo/living_room_far_fine.png`: after, on the fine grid. The steps are gone, and the shadows under the sofa, the armchair and the table follow the meshes.
+
+Seen from below, the inside of the lamp shade is now lit warm and smooth, as in the full model.
+
+### Cost at 1080p, 16 rays, 4 shadow rays
+
+| Setting | Frame |
+|---|---|
+| Far model, 64³ grid | 12.4 ms |
+| Far model, fine grid | 30.7 ms |
+| Fine grid, no shadow rays | 22.1 ms |
+| Fine grid, no denoiser | 26.1 ms |
+| Fine grid, neither | 17.5 ms |
+
+The fine near-field rays cost about 9 ms. The shadow rays cost about 8.5 ms, since they run all the way to the bulb on the fine grid. The denoiser costs about 4.5 ms, now that it filters the direct light too.
+
