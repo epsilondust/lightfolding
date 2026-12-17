@@ -33,8 +33,9 @@ struct Uniforms {
     var mlp: (Int32, Int32, Int32, Int32, Int32, Int32) = (0, 0, 0, 0, 0, 0)
     var perChannel: Int32 = 0, far: Int32 = 0, inputs: Int32 = 70, rays: Int32 = 16
     var directRays: Int32 = 4, faces: Int32 = 0, seed: Int32 = 0, contact: Int32 = 0
-    var fine: Int32 = 0, pad: (Int32, Int32, Int32) = (0, 0, 0)
+    var fine: Int32 = 0, history: Int32 = 0, pad: (Int32, Int32) = (0, 0)
     var sel = SIMD4<Float>(0, 1, 0, 0)  // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
+    var prevEye = SIMD4<Float>(), prevForward = SIMD4<Float>(), prevRight = SIMD4<Float>(), prevUp = SIMD4<Float>()
     init(_ c: Camera, n: Int, aspect: Float, scale: Float) {
         let (f, r, u) = c.basis
         eye = c.eye; self.n = Float(n); forward = f; tanHalfFov = tan(c.fovY / 2); right = r; self.aspect = aspect; up = u
@@ -131,14 +132,32 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Edge-aware smoothing of the traced visibility, and in far mode of the small lights' light, as mesh_picture does.
     /// The d key and --no-denoise turn it off.
     var denoise = true
+    /// The denoiser's passes, at least 2, at steps of 1, 2, 4 and so on pixels. --denoise-passes sets it. 2 look the
+    /// same as 4 once the history has filled, and save 2 ms at 1080p.
+    var denoisePasses = 2
     /// A far-field model's traced parts, at the size of the last frame: the near-field rays' hits' emission and
     /// the share of rays that got out, then the small lights' light.
     var nearTex: MTLTexture?, directTex: MTLTexture?
     /// The small lights, for a far-field model: their faces (center, normal, radiance), and a mask of their voxels.
     var facesBuffer: MTLBuffer?, faceCount = 0
     var smallMask: MTLTexture?
-    /// Near-field and shadow rays per pixel for a far-field model. --rays and --direct-rays set them.
-    var rays = 16, directRays = 4
+    /// Near-field and shadow rays per pixel and frame for a far-field model. --rays and --direct-rays set them.
+    /// With the history on, the frames add up to many more. --no-accumulate --rays 16 --direct-rays 4
+    /// --denoise-passes 4 draws the frame as it was before the history.
+    var rays = 4, directRays = 2
+    /// The traced parts' running average over the last historyFrames frames, see traceNear. The t key and
+    /// --no-accumulate turn it off. history holds two sets of (near-field parts, small lights' light, point):
+    /// historyParity says which set is the last frame's, and historyValid whether it holds a frame to reuse.
+    /// A moved piece drops all of it, since its shadows can fall anywhere: historyBoxes is where the boxes were.
+    var accumulate = true
+    let historyFrames: Int32 = 16
+    var history: [MTLTexture] = []
+    var historyParity = 0, historyValid = false
+    var historyBoxes: [SIMD3<Int32>] = []
+    var prevCamera = (SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>())
+    var frameIndex: Int32 = 0
+    /// Frames --snapshot draws before it keeps one, so the history has filled.
+    var snapshotFrames = 32
     /// The contact trial: a full model's irradiance times the cosine-weighted visibility of short rays from each
     /// mesh point, as mesh_picture traces them. The c key and --contact turn it on. It is a stand-in until a
     /// far-field model is trained: the model already learned the near field's light, so this darkens corners twice.
@@ -147,7 +166,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// emitting voxels, the grid stamped at the pieces' current places, and its mask of blocks that hold anything.
     /// The frame stamps it itself when a piece has moved, not the scene change, which runs behind the encoder and
     /// would leave the shadows a few frames behind the meshes. fineShift is what it was last stamped with.
-    var fineSource: MTLTexture?, fineGrid: MTLTexture?, fineMask: MTLTexture?
+    var fineSource: MTLTexture?, fineGrid: MTLTexture?, fineMask: MTLTexture?, fineCoarse: MTLTexture?
     var fineShift: [SIMD4<Int32>] = []
     let stampFinePipeline: MTLComputePipelineState, maskFinePipeline: MTLComputePipelineState
     var irradiance: MTLTexture?  // decodePixels' output, at the size of the last frame
@@ -385,9 +404,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                       bytesPerRow: nf, bytesPerImage: nf * nf)
         }
         // The stamped grid packs 2 x 2 x 2 fine voxels per byte. The mask's blocks are 4 fine voxels each way: at
-        // 512^3 that measured faster than 8, one voxel of the room, or 2.
-        precondition(nf % 4 == 0)
-        (fineSource, fineGrid, fineMask) = (t, grid(nf / 2), grid(nf / 4))
+        // 512^3 that measured faster than 8, one voxel of the room, or 2. The coarse mask's blocks are 16 fine voxels.
+        precondition(nf % 16 == 0)
+        (fineSource, fineGrid, fineMask, fineCoarse) = (t, grid(nf / 2), grid(nf / 4), grid(nf / 16))
     }
 
     func featureSizes(_ n: Int) -> [Int] { weights?.featureSizes(n) ?? (0..<16).map { n >> ($0 / 4) } }
@@ -492,6 +511,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             nearTex = device.makeTexture(descriptor: d)!
             directTex = device.makeTexture(descriptor: d)!
             let pair = [device.makeTexture(descriptor: d)!, device.makeTexture(descriptor: d)!]
+            history = (0..<6).map { _ in device.makeTexture(descriptor: d)! }
+            historyValid = false
             d.pixelFormat = .rg32Float
             denoiseTex = [device.makeTexture(descriptor: d)!, device.makeTexture(descriptor: d)!] + pair
         }
@@ -526,7 +547,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.drawPrimitives(type: .triangle, vertexStart: d.first, vertexCount: d.count)
         }
         enc.endEncoding()
-        if lit && (u.far == 1 || u.contact == 1), let src = fineSource, let fine = fineGrid, let mask = fineMask {
+        if lit && (u.far == 1 || u.contact == 1), let src = fineSource, let fine = fineGrid, let mask = fineMask, let coarse = fineCoarse {
             // The fine grid with each piece moved by as much as its box, then its mask, in the frame's own
             // command buffer, so the near-field and shadow rays move with the meshes. About 1.5 ms, on frames where a piece moved.
             var k = Int32(src.width / scene.n), count = Int32(scene.boxes.count)
@@ -546,23 +567,41 @@ final class Renderer: NSObject, MTKViewDelegate {
                 enc.setTextures([fine, mask], range: 0..<2)
                 enc.dispatchThreads(MTLSize(width: mask.width, height: mask.width, depth: mask.width),
                                     threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
+                b = Int32(mask.width / coarse.width)
+                enc.setBytes(&b, length: 4, index: 0)
+                enc.setTextures([mask, coarse], range: 0..<2)
+                enc.dispatchThreads(MTLSize(width: coarse.width, height: coarse.width, depth: coarse.width),
+                                    threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
                 enc.endEncoding()
             }
         }
         if lit && (u.far == 1 || u.contact == 1) {
             // A far-field model's traced parts first, or the contact rays, one thread per pixel.
+            // Only the shaded frames build on the history. The dump modes trace one fixed frame from scratch, so
+            // that demo/export.py check gets the same rays in each of its dumps.
+            let boxes = scene.boxes.map(\.lo)
+            let shaded = accumulate && u.mode == 0
+            if !shaded || boxes != historyBoxes { historyValid = false }
+            historyBoxes = boxes
+            u.history = historyValid ? historyFrames : 0
+            (u.prevEye, u.prevForward, u.prevRight, u.prevUp) = prevCamera
+            if shaded { frameIndex &+= 1; u.seed = frameIndex }
+            let last = 3 * historyParity, next = 3 * (1 - historyParity)
             let t = cb.makeComputeCommandEncoder()!
             t.setComputePipelineState(tracePipeline)
             t.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
             t.setBuffer(facesBuffer ?? device.makeBuffer(length: 36), offset: 0, index: 1)
-            t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask ?? albedo, nearTex, directTex, fineGrid ?? albedo, fineMask ?? albedo, fineSource ?? albedo], range: 0..<10)
+            t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask ?? albedo, nearTex, directTex, fineGrid ?? albedo, fineMask ?? albedo, fineSource ?? albedo, fineCoarse ?? albedo], range: 0..<11)
+            t.setTextures(Array(history[last..<last + 3] + history[next..<next + 3]), range: 11..<17)
             t.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
             if denoise {
                 t.setComputePipelineState(denoisePipeline)
                 t.setTextures([gbuffer[0], gbuffer[1], nearTex], range: 0..<3)
                 t.setTexture(directTex, index: 5)
-                for (i, var step) in [1, 2, 4, 8].map(Int32.init).enumerated() {
-                    t.setBytes(&step, length: 4, index: 1)
+                t.setTexture(history[next + 2], index: 8)
+                for i in 0..<denoisePasses {
+                    var pass = SIMD2<Int32>(1 << i, i == denoisePasses - 1 ? 1 : 0)
+                    t.setBytes(&pass, length: 8, index: 1)
                     t.setTexture(denoiseTex[(i + 1) % 2], index: 3)
                     t.setTexture(denoiseTex[i % 2], index: 4)
                     t.setTexture(denoiseTex[2 + (i + 1) % 2], index: 6)
@@ -571,6 +610,11 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
             }
             t.endEncoding()
+            if shaded {
+                historyParity = 1 - historyParity
+                historyValid = true
+                prevCamera = (SIMD4(u.eye, 0), SIMD4(u.forward, u.tanHalfFov), SIMD4(u.right, u.aspect), SIMD4(u.up, 0))
+            }
         }
         if lit {
             // The decoder for every pixel, one SIMD group per 8 x 4 tile.
@@ -672,6 +716,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     /// One frame into an offscreen texture, as RGBA bytes, for --snapshot.
     func snapshot(width: Int, height: Int) -> [UInt8] {
+        for _ in 1..<max(snapshotFrames, 1) { _ = offscreen(.bgra8Unorm, width: width, height: height, mode: 0) }
         let t = offscreen(.bgra8Unorm, width: width, height: height, mode: 0)
         var bgra = [UInt8](repeating: 0, count: width * height * 4)
         t.getBytes(&bgra, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)

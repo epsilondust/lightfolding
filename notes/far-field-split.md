@@ -409,3 +409,59 @@ Seen from below, the inside of the lamp shade is now lit warm and smooth, as in 
 
 The fine near-field rays cost about 9 ms. The shadow rays cost about 8.5 ms, since they run all the way to the bulb on the fine grid. The denoiser costs about 4.5 ms, now that it filters the direct light too.
 
+
+## A faster fine-grid far path (Dec 16)
+
+The fine-grid far path took 30.7 ms a frame at 1080p. The aim was 12 to 15 ms, without losing the fine shadows. A frame now takes 11.8 ms once the scene has been still for a moment, and 16.1 ms on a frame where a piece has just moved.
+
+### What changed, step by step
+
+Each step was timed at 1080p on an idle GPU, as the median of 20 frames. "Idle frame" means a still scene whose history has filled, which is what `--bench` now times after 64 warm-up frames.
+
+| Step | Frame |
+|---|---|
+| Before, 16 rays and 4 shadow rays, 4 denoiser passes | 30.5 ms |
+| A coarse skip level in the fine walk | 27.6 ms |
+| A history over frames, at 4 rays and 2 shadow rays a frame | 18.5 ms |
+| 2 denoiser passes instead of 4 | 16.3 ms |
+| Pixels with a full history trace on 1 frame in 4 | 11.8 ms |
+| A frame with no history to reuse, such as during a drag | 16.1 ms |
+
+Of the idle 11.8 ms, about 7.2 ms is the frame without any tracing: the G-buffer, the decoder and the shading.
+
+**The coarse skip level.** `fineHit` now checks two masks: blocks of 16 fine voxels, then blocks of 4. A ray crosses an empty block of 16 in one step. This pays mostly on the shadow rays, which cross the room's open air to reach the bulb. The picture is unchanged, pixel for pixel.
+
+**The history.** `traceNear` keeps a running average of the traced parts over 16 frames: the near hits' emission, V and the small lights' light. Each frame draws fresh random rays, since the seed now changes every frame. A pixel finds where its point was in the last frame through the last camera. It keeps that history only if the point stored there is the same one, within about two pixels. So the camera can orbit without losing the history, and a newly seen surface starts over from its own frame's rays. The average is taken before the denoiser, so the denoising does not pile up over frames. The denoiser's V variance counts the frames a pixel has averaged.
+
+When any piece moves, the whole history is dropped. The piece's shadows from the bulb can fall anywhere in the room, so there is no simple region to reset. That keeps the shadows exactly in step with a drag, at the cost of a noisier picture while dragging.
+
+**The skipped frames.** Once a pixel has 16 frames of history, it traces only on 1 frame in 4 and carries its history forward on the others. Whole 8 × 8 tiles take turns, so all the threads of a SIMD group skip together. A per-pixel pattern would save nothing, since a SIMD group waits for its slowest thread.
+
+**The denoiser.** With the history, 2 passes at steps of 1 and 2 pixels look the same as 4 passes. `--denoise-passes` sets the count, with at least 2.
+
+### How close the pictures are
+
+Rel L1 of 960 × 720 snapshots. The "256-ray" image is the old single frame at 256 rays and 64 shadow rays, as a stand-in for the converged truth.
+
+| Picture | Against the old `living_room_far_fine.png` | Against the 256-ray image |
+|---|---|---|
+| Old frame, `living_room_far_fine.png` | 0 | 0.0058 |
+| New, after 32 frames, `living_room_far_fast.png` | 0.0065 | 0.0032 |
+| New, one frame from scratch, as during a drag | | 0.0135 |
+| New, 32 frames, then the camera turned by 0.05 rad | | 0.0048 |
+
+The new still frame is closer to the 256-ray image than the old one was. Its difference from the old frame is mostly the old frame's own noise. A frame from scratch is grainier than the old frame, on the rug and the sofa, but its shadows are in the right place. With the table moved (`--move 1,-6,4`), the converged frame is at 0.0031 from the moved 256-ray image, and the drag frame at 0.0141.
+
+`export.py check` with model_far still gives rel L1 0.0006 and brightness 0.9999. The dump modes trace one fixed frame without the history, so that each of the check's dumps gets the same rays.
+
+### Controls
+
+- The t key and `--no-accumulate` turn the history off.
+- `--frames N` sets how many frames `--snapshot` draws before it keeps one. The default is 32. With 1, it shows a frame from scratch, as during a drag.
+- `--rays` and `--direct-rays` are now per frame, 4 and 2 by default. `--no-accumulate --rays 16 --direct-rays 4 --denoise-passes 4` draws the old frame.
+
+### Not done
+
+- The half-resolution tracing with an edge-aware upsample. After the history and the skipped frames it would save at most about 1 ms on an idle frame.
+- A frame during a drag traces every pixel at 4 rays and 2 shadow rays, so it is grainier than the old 16-ray frame. Tracing more rays on pixels with no history would fix the look, at about 30 ms for those frames.
+- The near hits' emission is still not denoised. Its speckle on the window sill shows in all the pictures, old and new.

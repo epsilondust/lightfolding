@@ -59,6 +59,7 @@ final class RoomView: MTKView {
         case "-": renderer.exposure /= 1.25
         case "c": renderer.contact.toggle()
         case "d": renderer.denoise.toggle()
+        case "t": renderer.accumulate.toggle()
         default: super.keyDown(with: e)
         }
     }
@@ -112,8 +113,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self else { return }
             let r = self.renderer!
-            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   scene change %.2f ms   exposure %.2f (- =)   contact %@ (c)   denoise %@ (d)",
-                                            r.scene.n, r.frameMs, r.gpuMs, r.encoderMs, r.exposure, r.contact ? "on" : "off", r.denoise ? "on" : "off")
+            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   scene change %.2f ms   exposure %.2f (- =)   contact %@ (c)   denoise %@ (d)   history %@ (t)",
+                                            r.scene.n, r.frameMs, r.gpuMs, r.encoderMs, r.exposure, r.contact ? "on" : "off", r.denoise ? "on" : "off",
+                                            r.accumulate ? "on" : "off")
         }
     }
 
@@ -149,6 +151,10 @@ func makeRenderer(_ device: MTLDevice) throws -> Renderer {
     // The contact trial, and the fine grid its rays use (demo/export.py fine). The c key toggles it.
     if args.contains("--contact") { r.contact = true }
     if args.contains("--no-denoise") { r.denoise = false }
+    // The traced parts' history, and how many frames --snapshot draws first: 1 shows a frame just after a drag.
+    if args.contains("--no-accumulate") { r.accumulate = false }
+    if let x = arg("--frames") { r.snapshotFrames = Int(x)! }
+    if let x = arg("--denoise-passes") { r.denoisePasses = max(Int(x)!, 2) }
     if let f = arg("--fine") { try r.loadFine(path: f) }
     r.upload()  // again, now that the weights are in: this runs the encoder
     return r
@@ -187,6 +193,8 @@ if offscreen {
         let enc = bench { r.upload(); return r.encoderMs }
         print(String(format: "%d^3: scene change %.2f ms", n, enc.gpu))
         for (w, h) in [(960, 720), (1920, 1080)] {
+            // The idle frame: a still scene whose traced parts have a full history, as most frames are.
+            for _ in 0..<64 { _ = r.offscreen(.bgra8Unorm, width: w, height: h, mode: 0) }
             let d = bench {
                 let t = r.offscreen(.bgra8Unorm, width: w, height: h, mode: 0)
                 _ = t
