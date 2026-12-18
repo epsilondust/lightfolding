@@ -212,12 +212,17 @@ int3 leaveBlock(int3 c, int B, float3 a, float3 d, float3 inv, float3 out, int3 
 // a voxel, then tests it. mask marks the blocks of 4 fine voxels that hold anything, and coarse the blocks of 16.
 // A ray crosses an empty block in one step instead of walking its fine voxels. The coarse level pays on the long
 // shadow rays to the lights, which cross the room's open air.
+// A ray that starts inside solid fine voxels passes through up to 3 of them and counts only what it hits after
+// open air. At a seam between two parts of one piece, like a table's frame and its top, the start 1.5 fine voxels
+// out can still land inside the other part. Its rays then hit at once, which drew dark dots along the seam. A ray
+// still in solid after 3 is deep inside, like the ground outside the room, and stops there as before.
 int3 fineHit(float3 a, float3 d, float len, texture3d<uint> fine, texture3d<uint> mask, texture3d<uint> coarse) {
     int nf = 2 * int(fine.get_width());
     int B = nf / int(mask.get_width()), C = nf / int(coarse.get_width());  // fine voxels per block, each way
     d = select(d, float3(1e-7), abs(d) < 1e-7);  // no zero components, so the slab times stay finite
     int3 i = int3(floor(a)), step = int3(sign(d));
     float3 inv = 1 / d, out = float3(step > 0);
+    bool inside = all(i >= 0) && all(i < nf) && fineAt(fine, i);
     for (int q = 0; q < 3 * int(len) + 3; q++) {
         float3 tn = (float3(i) + out - a) * inv;
         int ax = (tn.x <= tn.y && tn.x <= tn.z) ? 0 : (tn.y <= tn.z ? 1 : 2);
@@ -225,10 +230,12 @@ int3 fineHit(float3 a, float3 d, float len, texture3d<uint> fine, texture3d<uint
         i[ax] += step[ax];
         if (tt >= len || any(i < 0) || any(i >= nf)) break;
         int3 c = i / C;
-        if (coarse.read(uint3(c)).r == 0) { i = leaveBlock(c, C, a, d, inv, out, step); continue; }
+        if (coarse.read(uint3(c)).r == 0) { inside = false; i = leaveBlock(c, C, a, d, inv, out, step); continue; }
         c = i / B;
-        if (mask.read(uint3(c)).r == 0) { i = leaveBlock(c, B, a, d, inv, out, step); continue; }
-        if (fineAt(fine, i)) return i;
+        if (mask.read(uint3(c)).r == 0) { inside = false; i = leaveBlock(c, B, a, d, inv, out, step); continue; }
+        bool solid = fineAt(fine, i);
+        if (solid && !inside) return i;
+        inside = inside && solid && q < 3;
     }
     return int3(-1);
 }

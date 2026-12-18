@@ -635,3 +635,17 @@ Frames 32 and 33 differ by rel L1 0.0002. `export.py check` gives rel L1 0.0006 
 | Smooth drag | 21.0 ms | 23.0 ms | 27.8 ms | 19.2 ms |
 
 The shadow map is cheaper than any of the rays. A drag redraws it on every frame, which the drag's time includes.
+
+## Clean seams (Dec 17)
+
+The user saw dotted squares along the coffee table's frame. They came from the near-field rays, which still walk the fine grid. Where the frame meets the stone top, a ray's start, 1.5 fine voxels out along the normal, can land inside the other part of the same piece. Such a ray hit at once, so those pixels went dark in a dotted line along the fine voxels' staircase.
+
+`fineHit` now lets a ray that starts inside solid fine voxels pass through up to 3 of them, and counts only what it hits after open air. A ray still in solid after 3 is deep inside, like the ground outside the room, and stops there as before. Letting those through as well cost 2.5 ms on a still frame and 10 ms during a drag, because their rays then crossed the ground and the walls.
+
+The shadow rays to the small lights and `sunBounce`'s rays go through `fineHit` too, so they get the same fix.
+
+### Checks
+
+The near-field share that got out changes by more than 0.3 on 1897 pixels, along seams and the edges where pieces meet the floor and walls. The frame changes by rel L1 0.0020 overall. `export.py check` gives rel L1 0.0006 without the sun and 0.0001 with the direct sun. A still frame takes 12.2 ms and a drag 19.6 ms, as before.
+
+`out/demo/living_room_seams.png` is the room after the fix.
