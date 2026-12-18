@@ -153,9 +153,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     let historyFrames: Int32 = 16
     var history: [MTLTexture] = []
     var historyParity = 0, historyValid = false
-    var historyBoxes: [SIMD3<Int32>] = []
+    var historyBoxes: [SIMD3<Float>] = []
     var prevCamera = (SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>())
     var frameIndex: Int32 = 0
+    /// Each piece's place off its box's whole voxels, from a drag, so a dragged piece follows the mouse smoothly.
+    /// The mesh draws there exactly, and the fine grid is stamped at the nearest fine voxel. The room's own grid,
+    /// which the encoder and the model read, keeps the box's whole voxels.
+    var offsets: [Int: SIMD3<Float>] = [:]
+    /// Piece i's move from where the room file put it, in voxels, with its offset.
+    func place(_ i: Int) -> SIMD3<Float> { SIMD3<Float>(scene.boxes[i].lo &- scene.origins[i]) + (offsets[i] ?? .zero) }
     /// Frames --snapshot draws before it keeps one, so the history has filled.
     var snapshotFrames = 32
     /// The contact trial: a full model's irradiance times the cosine-weighted visibility of short rays from each
@@ -539,7 +545,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             if let e = d.emit { a.emit = SIMD4(e, 1) }
             if d.piece > 0 {
                 let i = Int(d.piece) - 1
-                a.offset = SIMD4(SIMD3<Float>(scene.boxes[i].lo &- scene.origins[i]), 0)
+                a.offset = SIMD4(place(i), 0)
             }
             enc.setVertexBytes(&a, length: MemoryLayout<DrawArgs>.stride, index: 2)
             enc.setFragmentBytes(&a, length: MemoryLayout<DrawArgs>.stride, index: 2)
@@ -549,15 +555,22 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.endEncoding()
         if lit && (u.far == 1 || u.contact == 1), let src = fineSource, let fine = fineGrid, let mask = fineMask, let coarse = fineCoarse {
             // The fine grid with each piece moved by as much as its box, then its mask, in the frame's own
-            // command buffer, so the near-field and shadow rays move with the meshes. About 1.5 ms, on frames where a piece moved.
+            // command buffer, so the near-field and shadow rays move with the meshes. About 1 ms, on frames where a piece moved,
+            // which during a drag is most frames: a piece moves by the nearest fine voxel, an eighth of a voxel.
             var k = Int32(src.width / scene.n), count = Int32(scene.boxes.count)
-            var shift = scene.boxes.indices.map { SIMD4<Int32>((scene.boxes[$0].lo &- scene.origins[$0]) &* k, 0) }
+            var shift = scene.boxes.indices.map { i -> SIMD4<Int32> in
+                let s = SIMD3<Int32>((place(i) * Float(k)).rounded(.toNearestOrAwayFromZero))
+                return SIMD4(s, s == .zero ? 0 : 1)
+            }
             if shift != fineShift {
                 fineShift = shift
                 let enc = cb.makeComputeCommandEncoder()!
                 enc.setComputePipelineState(stampFinePipeline)
                 enc.setBytes(&shift, length: MemoryLayout<SIMD4<Int32>>.stride * max(shift.count, 1), index: 0)
+                var moved = shift.indices.filter { shift[$0].w == 1 }.map(Int32.init)
+                count = Int32(moved.count)
                 enc.setBytes(&count, length: 4, index: 1)
+                enc.setBytes(&moved, length: 4 * max(moved.count, 1), index: 2)
                 enc.setTextures([src, fine], range: 0..<2)
                 enc.dispatchThreads(MTLSize(width: fine.width, height: fine.width, depth: fine.width),
                                     threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 4))
@@ -579,7 +592,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             // A far-field model's traced parts first, or the contact rays, one thread per pixel.
             // Only the shaded frames build on the history. The dump modes trace one fixed frame from scratch, so
             // that demo/export.py check gets the same rays in each of its dumps.
-            let boxes = scene.boxes.map(\.lo)
+            let boxes = scene.boxes.indices.map(place)
             let shaded = accumulate && u.mode == 0
             if !shaded || boxes != historyBoxes { historyValid = false }
             historyBoxes = boxes
@@ -675,7 +688,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     func pick(_ o: SIMD3<Float>, _ d: SIMD3<Float>) -> (Int, Float)? {
         var best: (Int, Float)?
         for (i, b) in scene.boxes.enumerated() {
-            let t0 = (SIMD3<Float>(b.lo) - o) / d, t1 = (SIMD3<Float>(b.hi) - o) / d
+            let off = offsets[i] ?? .zero
+            let t0 = (SIMD3<Float>(b.lo) + off - o) / d, t1 = (SIMD3<Float>(b.hi) + off - o) / d
             let tin = simd_reduce_max(simd_min(t0, t1)), tout = simd_reduce_min(simd_max(t0, t1))
             if tin <= tout && tout > 0 && tin < (best?.1 ?? .infinity) { best = (i, tin) }
         }

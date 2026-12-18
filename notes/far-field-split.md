@@ -465,3 +465,23 @@ The new still frame is closer to the 256-ray image than the old one was. Its dif
 - The half-resolution tracing with an edge-aware upsample. After the history and the skipped frames it would save at most about 1 ms on an idle frame.
 - A frame during a drag traces every pixel at 4 rays and 2 shadow rays, so it is grainier than the old 16-ray frame. Tracing more rays on pixels with no history would fix the look, at about 30 ms for those frames.
 - The near hits' emission is still not denoised. Its speckle on the window sill shows in all the pictures, old and new.
+
+## Smooth dragging (Dec 17)
+
+A dragged piece used to snap to whole voxels. It now follows the mouse smoothly, and so does its lighting, as closely as each grid allows.
+
+- **The mesh** draws exactly where the mouse puts it. The renderer keeps each piece's place off its box's whole voxels in `offsets`.
+- **The fine grid** is stamped at the nearest fine voxel, an eighth of a voxel. So the near-field rays and the shadow rays move in steps too small to see.
+- **The room's 64³ grid** keeps the box at the nearest whole voxel, since the encoder and the model read whole voxels. It still changes, and runs the encoder, only when the box crosses into a new voxel.
+
+During a drag the fine grid restamps, and the history starts over, on most frames. `stampFine` now settles an unmoved piece from the voxel's own owner bits and loops only over moved pieces. That took the restamp from about 1.5 ms to about 1 ms.
+
+`--bench` now also times a smooth drag, with a box moving a tenth of a voxel each frame. At 1080p on an idle GPU:
+
+| Frame | Time |
+|---|---|
+| Still scene, full history | 11.8 ms |
+| Smooth drag, no scene change | 17.1 ms GPU |
+| Drag frame that crosses into a new voxel, while the encoder runs | 21.7 ms wall |
+
+`--move` now takes parts of a voxel, as in `--move 1,-5.5,4.375`. Whole-voxel moves give the same pictures as before, pixel for pixel.

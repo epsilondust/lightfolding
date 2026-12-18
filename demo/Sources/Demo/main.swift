@@ -7,8 +7,9 @@ import UniformTypeIdentifiers
 /// Clicking a light or a blocker selects it, and dragging it moves it across the floor plan.
 final class RoomView: MTKView {
     var renderer: Renderer!
-    /// While a box is dragged: the height of the plane it slides on, and where on that plane the drag started.
-    private var grab: (y: Float, start: SIMD3<Float>, lo: SIMD3<Int32>)?
+    /// While a box is dragged: the height of the plane it slides on, where on that plane the drag started, and
+    /// where the box's low corner was then, offset included.
+    private var grab: (y: Float, start: SIMD3<Float>, lo: SIMD3<Float>)?
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -27,24 +28,27 @@ final class RoomView: MTKView {
         }
         renderer.selected = i
         let p = o + t * d
-        grab = (p.y, p, renderer.scene.boxes[i].lo)
+        grab = (p.y, p, SIMD3<Float>(renderer.scene.boxes[i].lo) + (renderer.offsets[i] ?? .zero))
     }
 
     override func mouseDragged(with e: NSEvent) {
         if let g = grab, let i = renderer.selected {
-            // Slide the box on the horizontal plane through the point that was grabbed, in whole voxels.
+            // Slide the box on the horizontal plane through the point that was grabbed, without snapping. The box
+            // takes the nearest whole voxels, for the room's grid, and the rest goes in the renderer's offset.
             let (o, d) = ray(e)
             guard abs(d.y) > 1e-4 else { return }
             let p = o + (g.y - o.y) / d.y * d
             var b = renderer.scene.boxes[i]
-            let size = b.hi &- b.lo
-            var lo = g.lo &+ SIMD3<Int32>(Int32((p.x - g.start.x).rounded()), 0, Int32((p.z - g.start.z).rounded()))
+            let size = SIMD3<Float>(b.hi &- b.lo)
+            var at = g.lo + SIMD3<Float>(p.x - g.start.x, 0, p.z - g.start.z)
             let bounds = renderer.scene.bounds
-            lo.x = min(max(lo.x, bounds.lo.x), bounds.hi.x - size.x)
-            lo.z = min(max(lo.z, bounds.lo.z), bounds.hi.z - size.z)
+            at.x = min(max(at.x, Float(bounds.lo.x)), Float(bounds.hi.x) - size.x)
+            at.z = min(max(at.z, Float(bounds.lo.z)), Float(bounds.hi.z) - size.z)
+            let lo = SIMD3<Int32>(at.rounded(.toNearestOrAwayFromZero))
+            renderer.offsets[i] = at - SIMD3<Float>(lo)
             if lo != b.lo {
                 b.lo = lo
-                b.hi = lo &+ size
+                b.hi = lo &+ SIMD3<Int32>(size)
                 renderer.scene.boxes[i] = b
                 renderer.sceneChanged()
             }
@@ -181,11 +185,14 @@ let offscreen = ["--snapshot", "--dump-scene", "--dump-hits", "--dump-E", "--dum
 if offscreen {
     let r = try makeRenderer(MTLCreateSystemDefaultDevice()!)
     if let m = arg("--move") {
-        // --move i,dx,dz moves box i across the floor plan, as a drag does, for checking edits offscreen.
-        let v = m.split(separator: ",").map { Int32($0)! }
-        r.scene.boxes[Int(v[0])].lo &+= [v[1], 0, v[2]]
-        r.scene.boxes[Int(v[0])].hi &+= [v[1], 0, v[2]]
-        r.selected = Int(v[0])
+        // --move i,dx,dz moves box i across the floor plan, as a drag does, for checking edits offscreen. The
+        // move may be in parts of a voxel, as a drag's is.
+        let v = m.split(separator: ",").map { Float($0)! }
+        let i = Int(v[0]), by = SIMD3<Float>(v[1], 0, v[2]), whole = SIMD3<Int32>(by.rounded(.toNearestOrAwayFromZero))
+        r.scene.boxes[i].lo &+= whole
+        r.scene.boxes[i].hi &+= whole
+        r.offsets[i] = by - SIMD3<Float>(whole)
+        r.selected = i
         r.upload()
     }
     if args.contains("--bench") {
@@ -212,6 +219,18 @@ if offscreen {
             while r.busy { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.001)) }
         }
         print(String(format: "%d^3: frame at 1920x1080 during a scene change, %.2f ms wall", n, during.sorted()[10]))
+        // A frame of a smooth drag: a box moves a tenth of a voxel each frame, without a scene change. The fine
+        // grid restamps and the history starts over, as on most frames of a drag.
+        // It runs last, since it leaves the history empty.
+        if !r.scene.boxes.isEmpty {
+            let d = bench {
+                r.offsets[0, default: .zero].x += 0.1
+                _ = r.offscreen(.bgra8Unorm, width: 1920, height: 1080, mode: 0)
+                return r.lastGpuMs
+            }
+            r.offsets[0] = nil
+            print(String(format: "%d^3: frame at 1920x1080 during a smooth drag, %.2f ms GPU, %.2f ms wall", n, d.gpu, d.wall))
+        }
     }
     if let p = arg("--dump-scene") {
         let (e, a) = r.scene.voxelize()

@@ -372,7 +372,9 @@ struct StampArgs { uint n, count, writeInput, hasBase; float scale; float4 wall,
 // The rays' fine grid at the pieces' current places. src is living_room.py --fine's grid: bit 0 where the
 // base is opaque, bits 1 to 6 the piece that owns the voxel, and bit 7 where it emits. A fine voxel is opaque if the base is, or if piece i,
 // moved by shift[i] fine voxels, has a voxel of its own there. Each thread writes one byte: 2 x 2 x 2 fine voxels.
-kernel void stampFine(constant int4* shift [[buffer(0)]], constant int& count [[buffer(1)]],
+// shift's w is 1 for a piece that moved. An unmoved piece is settled by the voxel's own owner bits, so the loop
+// over the pieces only runs over moved ones: moved lists their indices, and count says how many there are.
+kernel void stampFine(constant int4* shift [[buffer(0)]], constant int& count [[buffer(1)]], constant int* moved [[buffer(2)]],
                       texture3d<uint> src [[texture(0)]], texture3d<uint, access::write> fine [[texture(1)]],
                       uint3 g [[thread_position_in_grid]]) {
     int nf = int(src.get_width());
@@ -380,8 +382,10 @@ kernel void stampFine(constant int4* shift [[buffer(0)]], constant int& count [[
     uint bits = 0;
     for (int o = 0; o < 8; o++) {
         int3 f = 2 * int3(g) + int3(o & 1, (o >> 1) & 1, o >> 2);
-        uint occ = src.read(uint3(f)).r & 1;
-        for (int i = 0; i < count && occ == 0; i++) {
+        uint s = src.read(uint3(f)).r, owner = (s >> 1) & 63;
+        uint occ = (s & 1) | uint(owner > 0 && shift[owner - 1].w == 0);
+        for (int m = 0; m < count && occ == 0; m++) {
+            int i = moved[m];
             int3 h = f - shift[i].xyz;
             if (any(h < 0) || any(h >= nf)) continue;
             if (((src.read(uint3(h)).r >> 1) & 63) == uint(i + 1)) occ = 1;
