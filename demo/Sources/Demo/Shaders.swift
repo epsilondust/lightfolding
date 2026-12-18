@@ -24,6 +24,9 @@ struct Uniforms {
     // The last frame's camera, for finding where a point was on screen: eye, then forward with tanHalfFov in w,
     // right with aspect in w, and up.
     float4 prevEye, prevForward, prevRight, prevUp;
+    // The space the pieces moved through since the last frame, low and high corners in voxels, with moveLo.w 1
+    // when one moved. Then the small lights' center, with their radius in w, or -1 without small lights.
+    float4 moveLo, moveHi, light;
 };
 
 // The decoder MLP, as in train_decoder.Decoder.decode: 4 levels of 16 features read trilinearly at the point,
@@ -128,14 +131,23 @@ bool solidAt(int3 v, texture3d<float> albedo, int n) {
 // faces, and a ray that starts inside a solid voxel is blocked by its neighbors. So the point moves along its
 // normal's main axis onto the face between the last solid voxel and the first empty one above it. axis gets
 // that face's normal.
-float3 snapToFace(float3 p, float3 nrm, texture3d<float> albedo, int n, thread float3& axis) {
+// Only the voxels of the mesh's own piece count as solid, or of the base for a mesh that is no piece: the
+// emission grid's w holds each voxel's piece. Otherwise a floor point beside a table leg climbs into the leg's
+// voxels and reads the model at the table's height. That drew the leg's voxel as a box on the floor wherever the
+// mesh doesn't cover its voxels, as when a piece is dragged by part of a voxel.
+bool ownSolidAt(int3 v, texture3d<float> albedo, texture3d<float> emission, int n, int piece) {
+    return solidAt(v, albedo, n) && int(round(emission.read(uint3(v)).w)) == piece;
+}
+
+float3 snapToFace(float3 p, float3 nrm, texture3d<float> albedo, texture3d<float> emission, int piece, int n,
+                  thread float3& axis) {
     float3 m = abs(nrm);
     int a = m.x >= m.y && m.x >= m.z ? 0 : (m.y >= m.z ? 1 : 2);
     axis = 0;
     axis[a] = nrm[a] >= 0 ? 1 : -1;
     float3 q = p;
-    for (int i = 0; i < 3 && solidAt(int3(floor(q)), albedo, n); i++) q += axis;
-    for (int i = 0; i < 2 && !solidAt(int3(floor(q - axis)), albedo, n); i++) q -= axis;
+    for (int i = 0; i < 3 && ownSolidAt(int3(floor(q)), albedo, emission, n, piece); i++) q += axis;
+    for (int i = 0; i < 2 && !ownSolidAt(int3(floor(q - axis)), albedo, emission, n, piece); i++) q -= axis;
     q[a] = axis[a] > 0 ? floor(q[a]) : floor(q[a]) + 1;
     return q;
 }
@@ -538,7 +550,7 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
                          texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
                          array<texture3d<float>, 16> feats [[texture(2)]], texture2d<float, access::write> irradiance [[texture(18)]],
                          texture2d<float> nearTex [[texture(19)]], texture2d<float> directTex [[texture(20)]],
-                         texture3d<float> albedo [[texture(21)]],
+                         texture3d<float> albedo [[texture(21)]], texture3d<float> emission [[texture(22)]],
                          uint2 tileId [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
     threadgroup half X[8 * 72], H[8 * 64];  // layer 2 writes back into X
@@ -553,7 +565,7 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
     // Each axis normal's weight in the blend, and its sign. A far-field model instead runs once, at the point
     // snapped onto its voxel face, with that face's normal, as the traced parts were.
     float3 wgt = select(float3(0), N.xyz * N.xyz, N.xyz * N.xyz >= 1e-3), sgn = sign(N.xyz);
-    if (u.far && diffuse) { p = snapToFace(p, N.xyz, albedo, int(u.n), sgn); wgt = abs(sgn); }
+    if (u.far && diffuse) { p = snapToFace(p, N.xyz, albedo, emission, int(round(N.w)), int(u.n), sgn); wgt = abs(sgn); }
     uint count = 0;
     for (int i = 0; i < 3 && diffuse; i++) count += wgt[i] > 0;
     uint first = simd_prefix_exclusive_sum(count), total = simd_sum(count);
@@ -616,7 +628,7 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
                                    texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
                                    array<texture3d<float>, 16> feats [[texture(2)]], texture2d<float, access::write> irradiance [[texture(18)]],
                                    texture2d<float> nearTex [[texture(19)]], texture2d<float> directTex [[texture(20)]],
-                                   texture3d<float> albedo [[texture(21)]],
+                                   texture3d<float> albedo [[texture(21)]], texture3d<float> emission [[texture(22)]],
                                    uint2 tileId [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
     threadgroup half X[8 * 40], H[8 * 40];  // layer 2 writes back into X
@@ -627,7 +639,7 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
     bool diffuse = inside && P.w == 1;
     float3 p = P.xyz + 0.5 * N.xyz;  // half a voxel toward the air, as in decodePixels
     float3 wgt = select(float3(0), N.xyz * N.xyz, N.xyz * N.xyz >= 1e-3), sgn = sign(N.xyz);
-    if (u.far && diffuse) { p = snapToFace(p, N.xyz, albedo, int(u.n), sgn); wgt = abs(sgn); }
+    if (u.far && diffuse) { p = snapToFace(p, N.xyz, albedo, emission, int(round(N.w)), int(u.n), sgn); wgt = abs(sgn); }
     uint count = 0;
     for (int i = 0; i < 3 && diffuse; i++) count += wgt[i] > 0 ? 3 : 0;
     uint first = simd_prefix_exclusive_sum(count), total = simd_sum(count);
@@ -678,6 +690,20 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
     if (inside) irradiance.write(float4(E, 1), px);
 }
 
+// Whether a piece that moved since the last frame may have changed the traced parts at p: p is within the
+// near-field rays' 4 voxels of the space the piece moved through, or its shadow ray to the small lights' center
+// crosses that space, grown by the lights' radius.
+bool touchedByMove(float3 p, constant Uniforms& u) {
+    if (all(p >= u.moveLo.xyz - 4) && all(p <= u.moveHi.xyz + 4)) return true;
+    if (u.light.w < 0) return false;
+    float3 d = u.light.xyz - p;
+    float3 inv = 1 / select(d, float3(1e-7), abs(d) < 1e-7);
+    float3 t0 = (u.moveLo.xyz - u.light.w - p) * inv, t1 = (u.moveHi.xyz + u.light.w - p) * inv;
+    float3 a = min(t0, t1), b = max(t0, t1);
+    float tin = max(max(a.x, a.y), a.z), tout = min(min(b.x, b.y), b.z);
+    return tin <= tout && tout >= 0 && tin <= 1;
+}
+
 // A far-field model's traced parts for every mesh pixel, before the decoder: the near-field rays into nearTex,
 // as the hits' emission and the share of rays that got out, and the small lights' light into directTex.
 // They use the mesh's own normal. The model itself still reads its features at the point snapped onto its voxel face.
@@ -701,13 +727,17 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
     if (px.x >= nearTex.get_width() || px.y >= nearTex.get_height()) return;
     float4 P = gpos.read(px), N = gnrm.read(px);
     if (P.w != 1) { nearTex.write(0, px); directTex.write(0, px); histPosOut.write(0, px); return; }
+    // A point whose traced parts a moved piece may have changed starts over, with 4 times the rays, so the
+    // pixels around a dragged piece stay about as clean as before the history. The rest keep their history.
+    bool fresh = u.moveLo.w > 0 && touchedByMove(P.xyz, u);
+    int K = fresh ? 4 * u.rays : u.rays, S = fresh ? 4 * u.directRays : u.directRays;
     // Where the point was in the last frame, and its history there, if that is the same point.
     int W = nearTex.get_width(), H = nearTex.get_height();
     int2 pp = int2(-1);
     float4 hp = 0;
     float3 d = P.xyz - u.prevEye.xyz;
     float z = dot(d, u.prevForward.xyz);
-    if (u.history > 0 && z > 0.05) {
+    if (u.history > 0 && !fresh && z > 0.05) {
         float2 ndc = float2(dot(d, u.prevRight.xyz) / (z * u.prevForward.w * u.prevRight.w), dot(d, u.prevUp.xyz) / (z * u.prevForward.w));
         int2 at = int2(floor(float2((ndc.x + 1) * 0.5 * W, (1 - ndc.y) * 0.5 * H)));
         if (all(at >= 0) && at.x < W && at.y < H) {
@@ -726,18 +756,19 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
         return;
     }
     float3 axis, nr = normalize(N.xyz);
-    float3 q = snapToFace(P.xyz + 0.5 * N.xyz, nr, albedo, int(u.n), axis);
+    float3 q = snapToFace(P.xyz + 0.5 * N.xyz, nr, albedo, emission, int(round(N.w)), int(u.n), axis);
     uint st = pcg(px.x + 8192 * px.y + pcg(uint(u.seed)));
     // On the fine grid the rays start from the mesh point itself, as mesh_picture's do, and follow the pieces'
     // fine shapes. Without one they start from the snapped point on the room's own grid, so shadows are voxel-shaped.
-    float4 near = u.fine > 0 ? fineNear(P.xyz, nr, u.rays, st, fine, fineMask, fineCoarse, u.fine, fineSource, emission, small)
-                             : nearField(q, nr, u.rays, st, albedo, emission, small, int(u.n));
+    float4 near = u.fine > 0 ? fineNear(P.xyz, nr, K, st, fine, fineMask, fineCoarse, u.fine, fineSource, emission, small)
+                             : nearField(q, nr, K, st, albedo, emission, small, int(u.n));
     float4 direct = 0;
     // The contact trial for a full model, which already learned the near field's light, keeps only the visibility.
     if (!u.far) near.xyz = 0;
-    else direct = u.fine > 0 ? directLight(P.xyz, nr, faces, u.faces, u.directRays, st, FineGrid{fine, fineMask, fineCoarse, u.fine, 1.5 / float(u.fine)})
-                             : directLight(q, nr, faces, u.faces, u.directRays, st, CoarseGrid{albedo, int(u.n)});
-    float count = 1;
+    else direct = u.fine > 0 ? directLight(P.xyz, nr, faces, u.faces, S, st, FineGrid{fine, fineMask, fineCoarse, u.fine, 1.5 / float(u.fine)})
+                             : directLight(q, nr, faces, u.faces, S, st, CoarseGrid{albedo, int(u.n)});
+    // A fresh point's 4 times the rays count as 4 frames, in the history and in the denoiser's variance.
+    float count = fresh ? 4 : 1;
     if (pp.x >= 0) {
         // A running mean over the frames so far, then an exponential one once there are u.history of them. With
         // the skipped frames, a traced frame weighs as 1 in 16 still, so the history spans 4 times as many frames.
@@ -840,7 +871,7 @@ fragment float4 shadeMesh(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)
     bool diffuse = P.w == 1;
     // decodePixels lit the point half a voxel off the surface. See there.
     if (u.mode == 1) return float4(P.xyz + 0.5 * N.xyz, diffuse ? 1 : -1);
-    if (u.mode == 3) return float4(N.xyz, 0);
+    if (u.mode == 3) return float4(N.xyz, N.w);  // w: the piece the mesh belongs to, for snapToFace
     // A far-field model's traced parts, for demo/export.py check: the hits' emission and the share of rays out,
     // then the small lights' light.
     if (u.mode == 4) return nearTex.read(px);

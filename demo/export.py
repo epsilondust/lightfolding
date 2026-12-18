@@ -29,17 +29,20 @@ from scene import SOLID  # noqa: E402
 
 
 def load_scene(path):
-    """emission, sigma and albedo from the app's dump: emission RGBA, then albedo RGBA with alpha 1 for solid."""
+    """emission, sigma and albedo from the app's dump: emission RGBA, then albedo RGBA with alpha 1 for solid.
+    Emission's alpha is the piece that owns the voxel, 1 + its box index, or 0 for the base."""
     raw = np.fromfile(path, np.float32)
     n = round((len(raw) // 8) ** (1 / 3))
     e, a = raw.reshape(2, n, n, n, 4).transpose(0, 3, 2, 1, 4)  # [z, y, x] to [x, y, z]
     t = lambda x: torch.from_numpy(np.ascontiguousarray(x)).to(D.DEV)
-    return {"emission": t(e[..., :3]), "albedo": t(a[..., :3]), "sigma": t(np.repeat(a[..., 3:] * SOLID, 3, -1))}
+    return {"emission": t(e[..., :3]), "albedo": t(a[..., :3]), "sigma": t(np.repeat(a[..., 3:] * SOLID, 3, -1)),
+            "owner": t(np.rint(e[..., 3]).astype(np.int64))}
 
 
-def snap(p, n, scene):
+def snap(p, n, scene, piece=None):
     """The app's snapToFace: each point moves along its normal's main axis onto the face between the last solid
-    voxel and the first empty one above it. Returns the points and their faces' normals."""
+    voxel and the first empty one above it. Returns the points and their faces' normals. With piece, each point's
+    mesh's piece or 0, only the voxels of the point's own piece count as solid, as in the app's mesh path."""
     solid = (scene["sigma"] >= SOLID).all(-1)
     N = solid.shape[0]
     a = n.abs().argmax(1)
@@ -48,7 +51,8 @@ def snap(p, n, scene):
         v = q.floor().long()
         inside = ((v >= 0) & (v < N)).all(-1)
         v = v.clamp(0, N - 1)
-        return inside & solid[v[:, 0], v[:, 1], v[:, 2]]
+        s = inside & solid[v[:, 0], v[:, 1], v[:, 2]]
+        return s if piece is None else s & (scene["owner"][v[:, 0], v[:, 1], v[:, 2]] == piece)
     q = p.clone()
     for _ in range(3):
         m = sol(q)
@@ -73,7 +77,7 @@ def near_check():
     hits = read(sys.argv[3])
     ok = hits[:, 3] >= 0
     nr = torch.nn.functional.normalize(read(sys.argv[4], ok)[:, :3], dim=-1)
-    q, _ = snap(hits[ok, :3], nr, scene)
+    q, _ = snap(hits[ok, :3], nr, scene, read(sys.argv[4], ok)[:, 3].round().long())
     app_near, app_direct = read(sys.argv[5], ok), read(sys.argv[6], ok)[:, :3]
     split = R.small_lights(scene)
     solid, cos = D.weights()
@@ -134,7 +138,7 @@ def main():
             # Mesh pixels come with the normals file, voxel pixels with their normal's index in the hits file.
             mesh = len(sys.argv) == 9
             nrm = torch.nn.functional.normalize(read(sys.argv[6], ok)[:, :3], dim=-1) if mesh else D.NORMALS.to(D.DEV)[hits[ok, 3].long()]
-            q, e = snap(hits[ok, :3], nrm, scene)
+            q, e = snap(hits[ok, :3], nrm, scene, read(sys.argv[6], ok)[:, 3].round().long() if mesh else None)
             nf, direct = read(sys.argv[6 + mesh], ok), read(sys.argv[7 + mesh], ok)[:, :3]
             E = D.compose(model.decode(feats, q, e, scale), dict(emit=nf[:, :3], V=nf[:, 3], direct=direct))
         elif len(sys.argv) > 6:

@@ -485,3 +485,34 @@ During a drag the fine grid restamps, and the history starts over, on most frame
 | Drag frame that crosses into a new voxel, while the encoder runs | 21.7 ms wall |
 
 `--move` now takes parts of a voxel, as in `--move 1,-5.5,4.375`. Whole-voxel moves give the same pictures as before, pixel for pixel.
+
+## A clean drag (Dec 17)
+
+The user found two problems while dragging a piece in the live app, after the smooth drag. The shading around the moved piece looked voxel-shaped, and the drag showed raw noise.
+
+### The voxel shapes came from the snap, not the rays
+
+The fine tracing of a moved piece was fine: V follows the moved table's fine shape. The boxes came from the decoder's point. `snapToFace` moves a mesh point along its normal through solid 64³ voxels, onto the first open face. A floor point beside a table leg climbed through the leg's coarse voxels and read the model at the table's height. A coarse leg voxel is wider than the leg, and with a sub-voxel offset it no longer sits under its mesh. So the leg's voxel showed as a bright box on the floor. The same happened beside the lamp's end table.
+
+Now only the voxels of the point's own piece count as solid for the snap, or the base's voxels for a mesh that is no piece. The 64³ emission grid's w already held each voxel's piece, and the G-buffer's normal holds the mesh's piece. `export.py`'s `snap` does the same, from the piece in the normals dump and the owner in the scene dump. `Scene.voxelize` now writes that owner too, as the GPU stamp does. `export.py check` is back to rel L1 0.0006 and brightness 0.9999. A small patch remains where the floor's face lies under a piece's own coarse voxel, which training never saw.
+
+### The noise came from dropping the history
+
+Every moved frame dropped the whole history, so a drag showed single frames at 4 rays and 2 shadow rays. Now a moved piece drops the history only at points it may have changed:
+
+- points within 4 voxels of the space the piece moved through, which the near-field rays reach, and
+- points whose shadow ray to the small lights' center crosses that space, grown by the lights' radius.
+
+Those points trace 4 times the rays, which count as 4 frames in the history and in the denoiser's variance. The rest of the screen keeps its history, and its skipped frames.
+
+### Checks
+
+`--drag i,dx,dz,frames` runs a real drag offscreen, through the same `Renderer.move` the mouse uses, at 120 frames a second, with the scene changes running behind the frames as in the app. `--drag 1,-6,4,60` slides the table 6 voxels left and 4 forward.
+
+- `out/demo/living_room_drag_before.png`: halfway through the drag, before this change. It is grainy, with bright boxes at the table's leg and the end table.
+- `out/demo/living_room_drag_after.png`: the same frame now. It is clean.
+- `out/demo/living_room_drag_zoom.png`: the table in both, enlarged.
+
+The last frame of the drag is now at rel L1 0.0027 from the same view once the history has filled again, against 0.0136 before.
+
+At 1080p on an idle GPU, a frame of the smooth drag in `--bench` takes 18.3 ms, against 17.1 ms before. The still frame stays at 11.9 ms. The drag's cost depends on how much of the screen the moved piece and its shadow path cover.

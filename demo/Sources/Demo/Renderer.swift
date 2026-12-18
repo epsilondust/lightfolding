@@ -36,6 +36,7 @@ struct Uniforms {
     var fine: Int32 = 0, history: Int32 = 0, pad: (Int32, Int32) = (0, 0)
     var sel = SIMD4<Float>(0, 1, 0, 0)  // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
     var prevEye = SIMD4<Float>(), prevForward = SIMD4<Float>(), prevRight = SIMD4<Float>(), prevUp = SIMD4<Float>()
+    var moveLo = SIMD4<Float>(), moveHi = SIMD4<Float>(), light = SIMD4<Float>(0, 0, 0, -1)
     init(_ c: Camera, n: Int, aspect: Float, scale: Float) {
         let (f, r, u) = c.basis
         eye = c.eye; self.n = Float(n); forward = f; tanHalfFov = tan(c.fovY / 2); right = r; self.aspect = aspect; up = u
@@ -140,6 +141,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     var nearTex: MTLTexture?, directTex: MTLTexture?
     /// The small lights, for a far-field model: their faces (center, normal, radiance), and a mask of their voxels.
     var facesBuffer: MTLBuffer?, faceCount = 0
+    /// The small lights' faces' center, and the radius that holds them in w, or -1 without small lights.
+    var lightSphere = SIMD4<Float>(0, 0, 0, -1)
     var smallMask: MTLTexture?
     /// Near-field and shadow rays per pixel and frame for a far-field model. --rays and --direct-rays set them.
     /// With the history on, the frames add up to many more. --no-accumulate --rays 16 --direct-rays 4
@@ -148,7 +151,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// The traced parts' running average over the last historyFrames frames, see traceNear. The t key and
     /// --no-accumulate turn it off. history holds two sets of (near-field parts, small lights' light, point):
     /// historyParity says which set is the last frame's, and historyValid whether it holds a frame to reuse.
-    /// A moved piece drops all of it, since its shadows can fall anywhere: historyBoxes is where the boxes were.
+    /// A moved piece drops it only where the piece may have changed the traced parts, see touchedByMove in the
+    /// shaders: historyBoxes is where the pieces were, as place gives it.
     var accumulate = true
     let historyFrames: Int32 = 16
     var history: [MTLTexture] = []
@@ -300,6 +304,23 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     /// For a drag: rebuild as soon as the GPU is free, from the latest scene.
+    /// Puts box i's low corner at `at`, in voxels, kept inside the room's bounds, without snapping. The box takes
+    /// the nearest whole voxels, for the room's grid, and the rest goes in offsets.
+    func move(_ i: Int, to at: SIMD3<Float>) {
+        var b = scene.boxes[i], at = at
+        let size = SIMD3<Float>(b.hi &- b.lo)
+        at.x = min(max(at.x, Float(scene.bounds.lo.x)), Float(scene.bounds.hi.x) - size.x)
+        at.z = min(max(at.z, Float(scene.bounds.lo.z)), Float(scene.bounds.hi.z) - size.z)
+        let lo = SIMD3<Int32>(at.rounded(.toNearestOrAwayFromZero))
+        offsets[i] = at - SIMD3<Float>(lo)
+        if lo != b.lo {
+            b.lo = lo
+            b.hi = lo &+ SIMD3<Int32>(size)
+            scene.boxes[i] = b
+            sceneChanged()
+        }
+    }
+
     func sceneChanged() {
         dirty = true
         if !busy { upload(wait: false) }
@@ -380,6 +401,11 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
         faceCount = faces.count / 9
+        let centers = (0..<faceCount).map { SIMD3<Float>(faces[9 * $0], faces[9 * $0 + 1], faces[9 * $0 + 2]) }
+        if let first = centers.first {
+            let lo = centers.reduce(first, simd_min), hi = centers.reduce(first, simd_max)
+            lightSphere = SIMD4((lo + hi) / 2, simd_length(hi - lo) / 2 + 0.5)
+        }
         facesBuffer = faces.isEmpty ? device.makeBuffer(length: 36) : device.makeBuffer(bytes: faces, length: faces.count * 4)
         let d = MTLTextureDescriptor()
         d.textureType = .type3D
@@ -592,10 +618,21 @@ final class Renderer: NSObject, MTKViewDelegate {
             // A far-field model's traced parts first, or the contact rays, one thread per pixel.
             // Only the shaded frames build on the history. The dump modes trace one fixed frame from scratch, so
             // that demo/export.py check gets the same rays in each of its dumps.
-            let boxes = scene.boxes.indices.map(place)
+            let places = scene.boxes.indices.map(place)
             let shaded = accumulate && u.mode == 0
-            if !shaded || boxes != historyBoxes { historyValid = false }
-            historyBoxes = boxes
+            if !shaded || places.count != historyBoxes.count { historyValid = false }
+            // The space the moved pieces' boxes went through since the last frame: their old and new places.
+            var lo = SIMD3<Float>(repeating: .infinity), hi = -lo
+            if historyValid {
+                for i in places.indices where places[i] != historyBoxes[i] {
+                    let o = SIMD3<Float>(scene.origins[i]), size = SIMD3<Float>(scene.boxes[i].hi &- scene.boxes[i].lo)
+                    for p in [historyBoxes[i], places[i]] { lo = simd_min(lo, o + p); hi = simd_max(hi, o + p + size) }
+                }
+            }
+            u.moveLo = lo.x <= hi.x ? SIMD4(lo, 1) : .zero
+            u.moveHi = lo.x <= hi.x ? SIMD4(hi, 0) : .zero
+            u.light = lightSphere
+            historyBoxes = places
             u.history = historyValid ? historyFrames : 0
             (u.prevEye, u.prevForward, u.prevRight, u.prevUp) = prevCamera
             if shaded { frameIndex &+= 1; u.seed = frameIndex }
@@ -639,7 +676,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             c.setTextures([gbuffer[0], gbuffer[1]], range: 0..<2)
             c.setTextures(features, range: 2..<18)
             c.setTexture(irradiance, index: 18)
-            c.setTextures([nearTex, directTex, albedo], range: 19..<22)
+            c.setTextures([nearTex, directTex, albedo, emission], range: 19..<23)
             c.dispatchThreadgroups(MTLSize(width: (w + 7) / 8, height: (h + 3) / 4, depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
             c.endEncoding()
@@ -729,8 +766,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     /// One frame into an offscreen texture, as RGBA bytes, for --snapshot.
-    func snapshot(width: Int, height: Int) -> [UInt8] {
-        for _ in 1..<max(snapshotFrames, 1) { _ = offscreen(.bgra8Unorm, width: width, height: height, mode: 0) }
+    func snapshot(width: Int, height: Int, frames: Int? = nil) -> [UInt8] {
+        for _ in 1..<max(frames ?? snapshotFrames, 1) { _ = offscreen(.bgra8Unorm, width: width, height: height, mode: 0) }
         let t = offscreen(.bgra8Unorm, width: width, height: height, mode: 0)
         var bgra = [UInt8](repeating: 0, count: width * height * 4)
         t.getBytes(&bgra, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)

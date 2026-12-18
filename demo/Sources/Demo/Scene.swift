@@ -87,16 +87,17 @@ struct Scene {
 
     /// Emission, sigma and albedo grids, indexed [x, y, z] with x fastest, as RGBA so they fit 3D textures.
     /// Sigma is 50 (SOLID in scene.py) for opaque voxels and 0 for air. Later boxes paint over earlier ones.
+    /// Emission's w is the box that painted the voxel plus 1, or 0, as the GPU stamp writes it.
     func voxelize() -> (emission: [SIMD4<Float>], albedo: [SIMD4<Float>]) {
         var emission = hasBase ? baseEmission : [SIMD4<Float>](repeating: .zero, count: n * n * n)
         var albedo = hasBase ? baseAlbedo : [SIMD4<Float>](repeating: .zero, count: n * n * n)
-        func paint(_ lo: SIMD3<Int>, _ hi: SIMD3<Int>, _ a: SIMD3<Float>, _ e: SIMD3<Float>) {
+        func paint(_ lo: SIMD3<Int>, _ hi: SIMD3<Int>, _ a: SIMD3<Float>, _ e: SIMD3<Float>, _ owner: Float = 0) {
             for z in max(lo.z, 0)..<min(hi.z, n) {
                 for y in max(lo.y, 0)..<min(hi.y, n) {
                     for x in max(lo.x, 0)..<min(hi.x, n) {
                         let i = (z * n + y) * n + x
                         albedo[i] = SIMD4(a, 1)
-                        emission[i] = SIMD4(e, 0)
+                        emission[i] = SIMD4(e, owner)
                     }
                 }
             }
@@ -110,12 +111,12 @@ struct Scene {
             paint([0, 0, 0], [n, 1, n], Scene.floor, .zero)
             paint([0, n - 1, 0], [n, n, n], Scene.ceiling, .zero)
         }
-        for b in boxes where b.sprite < 0 {
-            paint(SIMD3<Int>(truncatingIfNeeded: b.lo), SIMD3<Int>(truncatingIfNeeded: b.hi), b.albedo, b.emission)
+        for (k, b) in boxes.enumerated() where b.sprite < 0 {
+            paint(SIMD3<Int>(truncatingIfNeeded: b.lo), SIMD3<Int>(truncatingIfNeeded: b.hi), b.albedo, b.emission, Float(k + 1))
         }
         // Sprite boxes paint only their solid voxels. Box order is kept only among plain boxes and among sprites,
         // which is enough here, since a room has one kind or the other.
-        for b in boxes where b.sprite >= 0 {
+        for (k, b) in boxes.enumerated() where b.sprite >= 0 {
             let lo = SIMD3<Int>(truncatingIfNeeded: b.lo), size = SIMD3<Int>(truncatingIfNeeded: b.hi &- b.lo)
             for z in 0..<size.z { for y in 0..<size.y { for x in 0..<size.x {
                 let s = Int(b.sprite) + (z * size.y + y) * size.x + x
@@ -123,7 +124,7 @@ struct Scene {
                 guard sprites[2 * s].w > 0, all(p .>= 0), all(p .< n) else { continue }
                 let i = (p.z * n + p.y) * n + p.x
                 albedo[i] = sprites[2 * s]
-                emission[i] = SIMD4(sprites[2 * s + 1].x, sprites[2 * s + 1].y, sprites[2 * s + 1].z, 0)
+                emission[i] = SIMD4(sprites[2 * s + 1].x, sprites[2 * s + 1].y, sprites[2 * s + 1].z, Float(k + 1))
             } } }
         }
         return (emission, albedo)

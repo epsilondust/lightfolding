@@ -33,25 +33,11 @@ final class RoomView: MTKView {
 
     override func mouseDragged(with e: NSEvent) {
         if let g = grab, let i = renderer.selected {
-            // Slide the box on the horizontal plane through the point that was grabbed, without snapping. The box
-            // takes the nearest whole voxels, for the room's grid, and the rest goes in the renderer's offset.
+            // Slide the box on the horizontal plane through the point that was grabbed, without snapping.
             let (o, d) = ray(e)
             guard abs(d.y) > 1e-4 else { return }
             let p = o + (g.y - o.y) / d.y * d
-            var b = renderer.scene.boxes[i]
-            let size = SIMD3<Float>(b.hi &- b.lo)
-            var at = g.lo + SIMD3<Float>(p.x - g.start.x, 0, p.z - g.start.z)
-            let bounds = renderer.scene.bounds
-            at.x = min(max(at.x, Float(bounds.lo.x)), Float(bounds.hi.x) - size.x)
-            at.z = min(max(at.z, Float(bounds.lo.z)), Float(bounds.hi.z) - size.z)
-            let lo = SIMD3<Int32>(at.rounded(.toNearestOrAwayFromZero))
-            renderer.offsets[i] = at - SIMD3<Float>(lo)
-            if lo != b.lo {
-                b.lo = lo
-                b.hi = lo &+ SIMD3<Int32>(size)
-                renderer.scene.boxes[i] = b
-                renderer.sceneChanged()
-            }
+            renderer.move(i, to: g.lo + SIMD3<Float>(p.x - g.start.x, 0, p.z - g.start.z))
         } else if e.modifierFlags.contains(.shift) { pan(e) } else { orbit(e) }
     }
 
@@ -181,7 +167,7 @@ func bench(_ reps: Int = 20, _ f: () -> Double) -> (gpu: Double, wall: Double) {
     return (gpu.sorted()[reps / 2], wall.sorted()[reps / 2])
 }
 
-let offscreen = ["--snapshot", "--dump-scene", "--dump-hits", "--dump-E", "--dump-normals", "--dump-near", "--dump-direct", "--bench"].contains { args.contains($0) }
+let offscreen = ["--snapshot", "--dump-scene", "--dump-hits", "--dump-E", "--dump-normals", "--dump-near", "--dump-direct", "--bench", "--drag"].contains { args.contains($0) }
 if offscreen {
     let r = try makeRenderer(MTLCreateSystemDefaultDevice()!)
     if let m = arg("--move") {
@@ -194,6 +180,26 @@ if offscreen {
         r.offsets[i] = by - SIMD3<Float>(whole)
         r.selected = i
         r.upload()
+    }
+    if let m = arg("--drag") {
+        // --drag i,dx,dz,frames slides box i by (dx, dz) voxels over that many frames, as a mouse drag does at 120
+        // frames a second, scene changes included. It saves --drag-out's frames at a quarter, half and the end of
+        // the drag, then a frame after the history has filled again.
+        let v = m.split(separator: ",").map { Float($0)! }
+        let i = Int(v[0]), frames = Int(v[3]), out = arg("--drag-out") ?? "drag"
+        let start = SIMD3<Float>(r.scene.boxes[i].lo) + (r.offsets[i] ?? .zero)
+        r.selected = i
+        for _ in 0..<32 { _ = r.offscreen(.bgra8Unorm, width: 960, height: 720, mode: 0) }
+        for f in 1...frames {
+            r.move(i, to: start + SIMD3<Float>(v[1], 0, v[2]) * Float(f) / Float(frames))
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.0 / 120))
+            if [frames / 4, frames / 2, frames].contains(f) {
+                savePNG(r.snapshot(width: 960, height: 720, frames: 1), width: 960, height: 720, to: "\(out)_\(f).png")
+            } else { _ = r.offscreen(.bgra8Unorm, width: 960, height: 720, mode: 0) }
+        }
+        while r.busy { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.001)) }
+        savePNG(r.snapshot(width: 960, height: 720), width: 960, height: 720, to: "\(out)_settled.png")
+        print("saved \(out)_*.png")
     }
     if args.contains("--bench") {
         // A scene change is timed from the request to its finished GPU work: the stamp, the conv net and the packing.
