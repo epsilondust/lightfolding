@@ -47,7 +47,7 @@ import procgen
 import reference
 from build_dataset import picture as dataset_picture, render, sync
 from cascades import INTERVAL0
-from reference import (DEV, NORMALS, cosine_rays, first_hit, shade, shift,
+from reference import (DEV, NORMALS, cosine_rays, first_hit, shade, shift, sky_of,
                        split_lights, teacher_grid, teacher_near, tonemap, weights, camera_hits)
 from scene import SOLID, cornell_box, load_npz
 
@@ -57,6 +57,23 @@ LEVELS = 4  # feature levels 0-3, at spacings 1, 2, 4 and 8 voxels
 K_TRAIN, K_EVAL = 36, 256  # near-field rays per training and per evaluation target; each must be a square
 MIX = {"wide": 0.8, "rung2": 0.2 / 3, "rung3": 0.2 / 3, "rung4": 0.2 / 3}  # families in training, by share of rooms
 BIG = 0.2  # share of training rooms at 64^3
+# Shares of the wide and chairs rooms that get tables, and of those with a window that get a sun: --tables and
+# --sun-rooms. At 0 the mix is exactly as before.
+TABLES, SUN_ROOMS = 0.0, 0.0
+
+
+def encoder_input(scene):
+    """The emission the encoder reads: the scene's own, plus a sun room's sunlit voxels' glow, as the app feeds the
+    sun's bounce to its encoder. The glow is the teacher's own first bounce of the sun, see sun_trace."""
+    return scene["emission"] + scene["glow"] if "glow" in scene else scene["emission"]
+
+
+def sun_trace(scene, solid, cos, split):
+    """teacher_grid's (L0, b) for a sun room's sun alone, with every other light off and the full room's sky, so
+    its windows' panels still let the sun through. b is then the sunlit voxels' glow: albedo / pi times the sun's
+    irradiance there, averaged over each voxel's exposed faces, which is the app's sunBounce."""
+    sun_only = dict(scene, emission=torch.zeros_like(scene["emission"]), sky=sky_of(scene, split))
+    return teacher_grid(sun_only, solid, cos, split)
 
 
 def surface(scene):
@@ -85,9 +102,10 @@ class Room:
     """A scene with its light grid and near field, which give irradiance targets at any surface points."""
 
     def __init__(self, scene, solid, cos):
-        self.scene = scene
         self.scale = scene["emission"].max().item()
         split = split_lights(scene)
+        # A sun room's encoder input carries its sunlit voxels' glow, see encoder_input.
+        self.scene = scene if "sun" not in scene else dict(scene, glow=sun_trace(scene, solid, cos, split)[1])
         self.L0, self.b = teacher_grid(scene, solid, cos, split)
         self.near = teacher_near(scene, self.L0, self.b, split)
         self.faces = surface(scene)
@@ -141,7 +159,7 @@ class Decoder(nn.Module):
         self.mlp = nn.Sequential(nn.Linear(LEVELS * FEAT + 3 + 3 * offset, H), nn.ReLU(), nn.Linear(H, H), nn.ReLU(), nn.Linear(H, out))
 
     def encode(self, scene, scale):
-        x = torch.cat([scene["emission"] / scale, scene["sigma"] / SOLID, scene["albedo"]], -1).permute(3, 0, 1, 2)[None]
+        x = torch.cat([encoder_input(scene) / scale, scene["sigma"] / SOLID, scene["albedo"]], -1).permute(3, 0, 1, 2)[None]
         h, feats = F.relu(self.stem(x)), []
         # Level 0 runs the blocks too by default, unlike rung 3. Its features must see a few voxels around a point
         # for contact shadows. A 64^3 scene still stops at level 3. Its level 3 sees the whole room already, as a 32^3 room's does.
@@ -222,7 +240,7 @@ class PerChannel(nn.Module):
         d = self.trunk(F.relu(self.dstem(sig.permute(3, 0, 1, 2)[:, None])), self.dconvs, 0)
         feats = [self.dheads[0](d).expand(3, -1, -1, -1, -1)]
         # Each channel's emission and albedo at the first channel level's spacing, as a batch of three.
-        x = F.avg_pool3d(torch.stack([scene["emission"] / scale, scene["albedo"]]).permute(4, 0, 1, 2, 3), 2 ** self.first)
+        x = F.avg_pool3d(torch.stack([encoder_input(scene) / scale, scene["albedo"]]).permute(4, 0, 1, 2, 3), 2 ** self.first)
         for i in range(1, LEVELS):
             d = self.trunk(F.relu(self.ddown(d)), self.dconvs, i)
             if i < self.first:
@@ -304,12 +322,15 @@ def train_seeds():
 def mix(seed, family=None):
     """A training room for a seed: the wide family most of the time, rungs 2 to 4 for the rest, and 64^3 for a fifth.
     Chairs rooms are always 64^3, where the chairs read as chairs, as in the living room.
+    A share TABLES of wide and chairs rooms get tables, and a share SUN_ROOMS of those with a window get a sun.
     Each step trains on one room, so rooms of both sizes mix freely. Returns procgen's (scene, params)."""
     rng = np.random.default_rng([99, seed])
     drawn = str(rng.choice(list(MIX), p=list(MIX.values())))  # always drawn, so the size draw below stays put
     fam = family or drawn
     n = 64 if rng.random() < BIG or fam == "chairs" else 32
-    return procgen.generate(fam, seed, n, DEV)
+    # Drawn after the size, so the family and size draws stay as they were.
+    tables, sun = rng.random() < TABLES, rng.random() < SUN_ROOMS
+    return procgen.generate(fam, seed, n, DEV, with_tables=tables, with_sun=sun)
 
 
 def train_scenes():
@@ -325,9 +346,13 @@ class LightRoom:
 
     With geometry and albedo fixed, the light grid, the bounce and the near field are all linear in each
     color channel of each light's emission. So the room's light for any mix is the same mix of the single-light
-    traces. Each light is traced in white at procgen's strength, and lit() scales it per channel."""
+    traces. Each light is traced in white at procgen's strength, and lit() scales it per channel.
+    A sun room's sun is one more trace, at its own color and unit power. lit() scales it to the sun's power times pi
+    times the lit room's brightest emission, as the app's sunUniforms does, so recoloring keeps the sun's share."""
 
     def __init__(self, scene, solid, cos):
+        sun = scene.get("sun")
+        scene = {k: v for k, v in scene.items() if k != "sun"}
         self.scene, self.faces = scene, surface(scene)
         # Each light has its own emission color, as procgen makes them. Row 0 is black, the non-emissive voxels.
         colors, inv = torch.unique(scene["emission"].reshape(-1, 3), dim=0, return_inverse=True)
@@ -343,8 +368,17 @@ class LightRoom:
             L0.append(l)
             b.append(bb)
         self.L0, self.b = torch.stack(L0), torch.stack(b)
+        self.sun = None
+        if sun is not None:
+            # The sun at its own color, with its largest channel at 1, and its power relative to pi times the room's
+            # brightest emission. Its trace's bounce is the encoder's glow at that power, see sun_trace.
+            E = sun[4:7]
+            self.sun_power = (E.max() / (math.pi * scene["emission"].max())).item()
+            self.sun = torch.cat([sun[:4], E / E.max()])
+            self.sky = sky_of(scene, self.split)
+            self.sun_L0, self.sun_b = sun_trace(dict(scene, sun=self.sun), solid, cos, self.split)
         # Where any light's bounce lands: the full room's bounce mask, for every mix of positive strengths.
-        self.mask = self.b.any(-1).any(0)
+        self.mask = self.b.any(-1).any(0) | (self.sun_b.any(-1) if self.sun is not None else False)
 
     def lit(self, c):
         """The room with light i's color times strength set to c[i] (lights, 3): (scene, scale, near field)."""
@@ -352,6 +386,10 @@ class LightRoom:
         L0 = torch.einsum("lc,ltcxyz->tcxyz", c, self.L0).contiguous()
         b = torch.einsum("lc,lxyzc->xyzc", c, self.b).contiguous()
         scene = dict(self.scene, emission=emission)
+        if self.sun is not None:
+            s = self.sun_power * math.pi * emission.max()
+            L0, b = L0 + s * self.sun_L0, b + s * self.sun_b
+            scene |= dict(sun=torch.cat([self.sun[:4], s * self.sun[4:]]), sky=self.sky, glow=s * self.sun_b)
         return scene, emission.max().item(), teacher_near(scene, L0, b, self.split, self.mask)
 
 
@@ -373,18 +411,26 @@ def transform(k, scene, o, n):
     normals in voxel units. Bit 0 mirrors x, bit 1 mirrors z, and bit 2 swaps x and z. Irradiance is unchanged
     by it, so a target computed before the transform still holds after it.
     The octahedral direction grid has its pole along z. So the mirrors (k < 4) are symmetries of the grid too, but
-    a swap is not, and a swapped room's carried-over target differs from a fresh trace by the grid's error."""
+    a swap is not, and a swapped room's carried-over target differs from a fresh trace by the grid's error.
+    A sun room's glow turns with the grids, and its sun's direction with the normals. The target needs neither, but
+    the encoder reads the glow, and the sun keeps pointing through the same window."""
     size = scene["sigma"].shape[0]
-    g = {key: scene[key] for key in ("emission", "sigma", "albedo")}
+    g = {key: scene[key] for key in ("emission", "sigma", "albedo", "glow") if key in scene}
+    sun = scene["sun"].clone() if "sun" in scene else None
     o, n = o.clone(), n.clone()
     for bit, axis in ((1, 0), (2, 2)):
         if k & bit:
             g = {key: v.flip(axis) for key, v in g.items()}
             o[:, axis], n[:, axis] = size - o[:, axis], -n[:, axis]
+            if sun is not None:
+                sun[axis] = -sun[axis]
     if k & 4:
         g = {key: v.transpose(0, 2) for key, v in g.items()}
         o, n = o[:, [2, 1, 0]], n[:, [2, 1, 0]]
-    return {key: v.contiguous() for key, v in g.items()}, o, n
+        if sun is not None:
+            sun[[0, 2]] = sun[[2, 0]]
+    out = {key: v.contiguous() for key, v in g.items()}
+    return (out if sun is None else out | {"sun": sun}), o, n
 
 
 class Pool:
@@ -641,12 +687,13 @@ def contact(count=24, cols=6, family="wide"):
         img = Image.fromarray(dataset_picture(scene, room.L0, room.b, room.near))
         kinds = ", ".join(sorted({l["kind"] for l in p["lights"]}))
         text = f"s{s} {p['n']}^3 {len(p['lights'])} lights{' (dominant)' if p['dominant'] is not None else ''}" \
-               f"{', open front' if p['open_front'] else ''}{', %d chairs' % len(p['chairs']) if 'chairs' in p else ''}\n{kinds}"
+               f"{', open front' if p['open_front'] else ''}{', %d chairs' % len(p['chairs']) if 'chairs' in p else ''}" \
+               f"{', %d tables' % len(p['tables']) if p.get('tables') else ''}{', sun' if p.get('sun') else ''}\n{kinds}"
         ImageDraw.Draw(img).multiline_text((4, 2), text, fill=(255, 255, 0))
         tiles.append(np.asarray(img))
     rows = [np.concatenate(tiles[i:i + cols], 1) for i in range(0, count, cols)]
     os.makedirs("out/decoder", exist_ok=True)
-    path = f"out/decoder/{family}_contact_sheet.png"
+    path = f"out/decoder/{family}{'_tables' if TABLES else ''}{'_sun' if SUN_ROOMS else ''}_contact_sheet.png"
     Image.fromarray(np.concatenate(rows, 0)).save(path)
     print(f"saved {path}")
 
@@ -836,6 +883,10 @@ def main():
                     help="8 rotations and mirrors, or only the 4 mirrors that are exact for the direction grid")
     ap.add_argument("--chairs", type=float, default=0.0,
                     help="share of the wide family's rooms that get FromThinAir chairs; with contact, show chairs rooms")
+    ap.add_argument("--tables", type=float, default=0.0,
+                    help="share of wide and chairs rooms that get coffee tables, low shelves and benches")
+    ap.add_argument("--sun-rooms", type=float, default=0.0,
+                    help="share of rooms with a window that get a directional sun through it")
     ap.add_argument("--arch", choices=tuple(ARCHS), default="joint",
                     help="joint: one network over all nine input channels. perchannel: one network per color channel, "
                          "with shared weights and a shared density trunk; see PerChannel")
@@ -861,6 +912,8 @@ def main():
     if args.cmd == "compare":
         compare(args.tags)
         return
+    global TABLES, SUN_ROOMS
+    TABLES, SUN_ROOMS = args.tables, args.sun_rooms
     if args.chairs > 0:
         # The chairs family takes its share out of the wide family's. Left at 0, the mix stays exactly as it was.
         global MIX
@@ -884,7 +937,8 @@ def main():
         os.makedirs("out/decoder", exist_ok=True)
         torch.save({"state": model.state_dict(), "steps": steps, "secs": secs, "rays": args.rays, "loss": args.loss,
                     "points": args.points, "level0": args.level0, "pool": args.pool, "refresh": args.refresh,
-                    "symmetries": args.symmetries, "chairs": args.chairs, "arch": args.arch,
+                    "symmetries": args.symmetries, "chairs": args.chairs, "tables": args.tables,
+                    "sun_rooms": args.sun_rooms, "arch": args.arch,
                     "channel_start": args.channel_start, "target": args.target, "offset": False,
                     "teacher": args.teacher},
                    f"out/decoder/model{args.tag}.pt")

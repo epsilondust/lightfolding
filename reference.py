@@ -392,6 +392,51 @@ def direct_light(code, faces, o, nrm, n, S=16, seed=0):
     return E, var
 
 
+def sun_light(code, sky, sun, o, nrm, n, S=16, seed=0):
+    """Irradiance at points o with normals nrm from a directional sun, by S shadow rays per point.
+
+    sun is (7,): the direction toward the sun, the cosine of its angular radius, and its irradiance on a surface
+    facing it, in rgb. Each ray goes toward a random point of the sun's disk, uniform over the cone. A ray reaches
+    the sun if it leaves the grid, or if it hits a voxel of sky, (n, n, n) bool: an emitting voxel that is no small
+    light, like a window's panel, as the app's sunVisible rules. sky_of gives it. A small light blocks the sun.
+    A zero normal gives fluence instead, for translucent voxels. Points are in coarse voxel units of an n^3 grid.
+    Also returns the variance of each point's mean luminance, for the denoiser, as direct_light does.
+    """
+    E, var = torch.zeros(len(o), 3, device=DEV), torch.zeros(len(o), device=DEV)
+    if len(o) == 0:
+        return E, var
+    L, cosR, Es = sun[:3], sun[3], sun[4:7]
+    k = code.shape[0] // n
+    g = torch.Generator(device=DEV).manual_seed(seed)
+    u = torch.rand(len(o), S, 2, device=DEV, generator=g)
+    c = 1 - u[..., 0] * (1 - cosR)
+    s, phi = (1 - c * c).clamp(min=0).sqrt(), 2 * math.pi * u[..., 1]
+    t = F.normalize(torch.linalg.cross(L, torch.tensor([1.0, 0, 0], device=DEV) if L[0].abs() < 0.9
+                                       else torch.tensor([0, 1.0, 0], device=DEV)), dim=0)
+    b = torch.linalg.cross(L, t)
+    d = c[..., None] * L + s[..., None] * (phi.cos()[..., None] * t + phi.sin()[..., None] * b)
+    cx = torch.where((nrm == 0).all(-1, keepdim=True), 1.0, (d * nrm[:, None]).sum(-1).clamp(min=0))
+    live = cx > 0
+    lit = torch.zeros_like(cx)
+    hit, hv = first_hit(code, o[:, None].expand(-1, S, -1)[live] * k, d[live], 2 * code.shape[0])
+    hv = (hv // k).clamp(0, n - 1)
+    lit[live] = torch.where(hit == 0, 1.0, sky[hv[:, 0], hv[:, 1], hv[:, 2]].float())
+    w = cx * lit
+    E = w.mean(1)[:, None] * Es
+    var = (Es.mean() * w).var(1) / S
+    return E, var
+
+
+def sky_of(scene, split):
+    """The voxels a sun ray reaches the sun through: scene["sky"] if the scene carries it, else its emitting voxels
+    that are no small light. A room traced one light at a time carries its full room's sky."""
+    if "sky" in scene:
+        return scene["sky"]
+    small = split[0]
+    lit = scene["emission"].sum(-1) > 0
+    return lit if small is None else lit & ~small
+
+
 def far_light(L0f, valid, N, x, d):
     """Merged level 0 at points x (coarse voxel units), each in its own direction d.
 
@@ -628,11 +673,19 @@ def teacher_grid(scene, solid, cos, split):
     """light_grid for the teacher: (L0, b). The split's small lights leave the cascade, and their light reaches
     the bounce by shadow rays instead, so it is counted once."""
     small, faces = split
-    if small is None:
+    sun = scene.get("sun")
+    if small is None and sun is None:
         return light_grid(scene, solid, cos)[:2]
-    rest = scene["emission"] * ~small[..., None]
-    code, f = code_grid(scene["sigma"], rest)[0], radiant(faces, scene["emission"])
-    direct = lambda o, nrm: direct_light(code, f, o, nrm, rest.shape[0])[0]
+    rest = scene["emission"] if small is None else scene["emission"] * ~small[..., None]
+    code = code_grid(scene["sigma"], rest)[0]
+    n = rest.shape[0]
+    sky = sky_of(scene, split)
+    f = None if small is None else radiant(faces, scene["emission"])
+    # A sun room's sun reaches the bounce as the small lights do: its sunlit voxels glow with albedo / pi times
+    # its irradiance there, averaged over their exposed faces, which is the app's sunBounce.
+    def direct(o, nrm):
+        E = direct_light(code, f, o, nrm, n)[0] if f is not None else torch.zeros(len(o), 3, device=DEV)
+        return E + (sun_light(code, sky, sun, o, nrm, n)[0] if sun is not None else 0)
     return light_grid(dict(scene, emission=rest), solid, cos, direct=direct)[:2]
 
 
@@ -641,7 +694,8 @@ def teacher_near(scene, L0, b, split, mask=None):
     small, faces = split
     rest = scene["emission"] if small is None else scene["emission"] * ~small[..., None]
     lit = dict(scene, emission=rest + b)
-    return NearField(*code_grid(lit["sigma"], rest), lit, L0, b, mask, None if small is None else radiant(faces, scene["emission"]))
+    sun = None if scene.get("sun") is None else (scene["sun"], sky_of(scene, split))
+    return NearField(*code_grid(lit["sigma"], rest), lit, L0, b, mask, None if small is None else radiant(faces, scene["emission"]), sun)
 
 
 class NearField:
@@ -655,9 +709,10 @@ class NearField:
     The room has none. Carry transmittance along the short rays when a scene with glass needs it.
     """
 
-    def __init__(self, code, palette, lit, L0, bounce, lit_mask=None, direct=None):
+    def __init__(self, code, palette, lit, L0, bounce, lit_mask=None, direct=None, sun=None):
         # direct is small lights' faces as (centers, normals, radiance), which irradiance adds by shadow rays.
-        self.n, self.direct = lit["sigma"].shape[0], direct
+        # sun is a sun room's (sun, sky), as sun_light takes them, which irradiance adds to direct by shadow rays too.
+        self.n, self.direct, self.sun = lit["sigma"].shape[0], direct, sun
         self.code, self.palette, self.k = code, palette, code.shape[0] // self.n
         self.L0f = L0.permute(2, 3, 4, 0, 1).reshape(-1, 3).contiguous()
         self.valid = (lit["sigma"] < SOLID).any(-1).flatten().float()
@@ -690,6 +745,9 @@ class NearField:
         if self.direct is not None:
             Ed, vd = direct_light(self.code, self.direct, o + eps * nrm, nrm, self.n, max(4, K // 4), seed + 7919)
             var = var + vd
+        if self.sun is not None:
+            Es, vs = sun_light(self.code, self.sun[1], self.sun[0], o + eps * nrm, nrm, self.n, max(4, K // 4), seed + 104729)
+            Ed, var = Ed + Es, var + vs
         if not parts:
             return E + Ed, var
         p = dict(emit=pt[:, :3], bounce=pt[:, 3:6], far=E - pt[:, :3] - pt[:, 3:6], direct=Ed, V=pt[:, 6])

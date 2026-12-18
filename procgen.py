@@ -16,6 +16,11 @@ Families, one per rung of the ladder in notes/step4-general-model-plan.md:
     wide   everything the decoder has to read, varied: see wide()
     chairs a wide room with 2 to 6 chairs from FromThinAir standing on its floor (see procgen_chairs.py),
            lit by the living room's kinds of light as well: windows, pendants and lamps
+
+generate's tables and sun add to a wide or chairs room, from the same random stream after everything else, so a
+room drawn without them is exactly as before:
+    tables  1 to 3 low, wide pieces on the floor: coffee tables, low shelves and benches (see tables())
+    sun     a directional sun through one of the room's windows, for a room that has one (see sun())
 """
 
 import numpy as np
@@ -316,12 +321,87 @@ def wide(rng, n, room_lights=False):
     return sigma, emission, alb, p
 
 
+def tables(rng, n, sigma, alb, count, zc):
+    """Low, wide pieces standing on the floor, clear of everything already in the room: a top on legs or on side
+    panels, so the floor under it is partly open and partly shaded, as under the living room's coffee table.
+    Each is a coffee table (a top on 4 legs), a low shelf (a top and a middle board on 2 side panels) or a bench
+    (a top on 2 side panels). Heights run from 3 to 8 voxels at 64^3, scaled with n.
+    Returns each piece as [kind, x0, z0, x1, z1, height, albedo]."""
+    s = n / 32
+    S = lambda v: max(1, round(v * s))
+    solid = np.full(3, SOLID, np.float32)
+    out = []
+    for _ in range(100):
+        if len(out) == count:
+            break
+        kind = str(rng.choice(["coffee table", "low shelf", "bench"]))
+        h = int(rng.integers(max(2, S(1.5)), S(4) + 1))
+        w, d = int(rng.integers(S(4), S(12) + 1)), int(rng.integers(S(3), S(7) + 1))
+        if rng.random() < 0.5:
+            w, d = d, w
+        x0, z0 = int(rng.integers(2, n - 2 - w)), int(rng.integers(zc, n - 2 - d))
+        x1, z1 = x0 + w, z0 + d
+        # A voxel of air all around, so a piece never touches a light or another piece.
+        if (sigma[x0 - 1:x1 + 1, 1:h + 2, z0 - 1:z1 + 1] != 0).any():
+            continue
+        a = albedo(rng, rng.random() < 0.33)
+        t = 1  # the top's and the legs' thickness: one voxel, as thin as the room grid allows
+        parts = [(x0, h - t + 1, z0, x1, h + 1, z1)]  # the top, its upper face at height h
+        if kind == "coffee table":
+            parts += [(x, 1, z, x + t, h - t + 1, z + t) for x in (x0, x1 - t) for z in (z0, z1 - t)]
+        else:
+            # The side panels run along the shorter side, at the ends of the longer one.
+            if w >= d:
+                parts += [(x0, 1, z0, x0 + t, h - t + 1, z1), (x1 - t, 1, z0, x1, h - t + 1, z1)]
+            else:
+                parts += [(x0, 1, z0, x1, h - t + 1, z0 + t), (x0, 1, z1 - t, x1, h - t + 1, z1)]
+            if kind == "low shelf" and h >= 4:
+                m = 1 + (h - t) // 2
+                parts.append((x0, m, z0, x1, m + 1, z1))
+        for b0, b1, b2, b3, b4, b5 in parts:
+            sigma[b0:b3, b1:b4, b2:b5], alb[b0:b3, b1:b4, b2:b5] = solid, a
+        out.append([kind, x0, z0, x1, z1, h, a])
+    return out
+
+
+# The app's default sun, --sun 160,35,3, in sun()'s terms: its color, and its irradiance in multiples of pi times
+# the room's brightest emission. Its angular size is the app's default too, 4 degrees across.
+SUN_COLOR, SUN_SIZE = np.array([1.0, 0.9, 0.75]), 4.0
+
+
+def sun(rng, p):
+    """A directional sun through one of the room's windows, or None for a room without one.
+    It comes in through the window's wall from 20 to 55 degrees up, and up to 50 degrees to either side of
+    straight on, so its patch falls inside the room. Its power is 1.5 to 4.5 times pi times the room's brightest
+    emission, around the app's default of 3, and its color runs from the app's warm sun toward white.
+    Returns [direction toward the sun (x, y, z), cosine of its angular radius, color (r, g, b), power]."""
+    windows = [l["at"] for l in p["lights"] if l["kind"] == "window"]
+    if not windows:
+        return None
+    wall = windows[int(rng.integers(len(windows)))][1]
+    out = {0: np.array([-1.0, 0, 0]), 1: np.array([1.0, 0, 0]), 2: np.array([0, 0, 1.0])}[wall]  # out of the room
+    side = np.array([-out[2], 0, out[0]])
+    el, az = np.radians(rng.uniform(20, 55)), np.radians(rng.uniform(-50, 50))
+    d = np.cos(el) * (np.cos(az) * out + np.sin(az) * side) + np.sin(el) * np.array([0, 1.0, 0])
+    color = SUN_COLOR + rng.uniform(0, 0.6) * (1 - SUN_COLOR)
+    return [*d.round(4).tolist(), float(np.cos(np.radians(SUN_SIZE / 2))), *color.round(3).tolist(),
+            round(float(rng.uniform(1.5, 4.5)), 3)]
+
+
+def sun_vector(s, emission):
+    """sun()'s list as reference.sun_light takes it: direction, cosine of its radius, and its irradiance in rgb, from
+    its power times pi times the brightest emission, as the app's sunUniforms makes it."""
+    return [*s[:4], *(np.array(s[4:7]) * s[7] * np.pi * float(emission.max()))]
+
+
 def held_combination(params):
     """True for the pairing kept out of training to test generalization: a ceiling panel in a room open at the front."""
     return bool(params.get("open_front")) and any(l["kind"] == "ceiling panel" for l in params.get("lights", ()))
 
 
-def generate(family, seed, n=32, device="cpu"):
+def generate(family, seed, n=32, device="cpu", with_tables=False, with_sun=False):
+    """A room of a family. with_tables and with_sun add tables and a sun to a wide or chairs room, see the module
+    docstring. A sun room's scene has a "sun" entry as reference.sun_light takes it."""
     assert family in FAMILIES, family
     rng = np.random.default_rng([FAMILIES.index(family), seed])
     if family in ("wide", "chairs"):
@@ -331,9 +411,15 @@ def generate(family, seed, n=32, device="cpu"):
 
             # The chairs keep clear of everything wide() made, so no light is ever covered.
             params["chairs"] = procgen_chairs.place(rng, n, sigma, albedo_, int(rng.integers(2, 7)), n // 4, albedo)
+        if with_tables:
+            params["tables"] = tables(rng, n, sigma, albedo_, int(rng.integers(1, 4)), n // 4)
+        if with_sun:
+            params["sun"] = sun(rng, params)
         eye = np.array([n / 2, n / 3, 1.2], np.float32)
         scene = {k: torch.from_numpy(v).to(device) for k, v in
                  (("emission", emission), ("sigma", sigma), ("albedo", albedo_), ("eye", eye))}
+        if params.get("sun"):
+            scene["sun"] = torch.tensor(sun_vector(params["sun"], emission), dtype=torch.float32, device=device)
         return scene, {"family": family, "seed": seed, "n": n} | params
     fixed_pills, fixed_lights, fixed_blocks = layout(n)
     params, glow_box = {"family": family, "seed": seed, "n": n}, None

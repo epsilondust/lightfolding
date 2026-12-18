@@ -669,3 +669,43 @@ These pointed at the sun's bounce, because the squares vanish with `--bounce-gai
 ### Checks
 
 Frames change by rel L1 0.0001 overall, on 2110 pixels. `export.py check` gives rel L1 0.0006 without the sun and 0.0001 with the direct sun. `out/demo/living_room_leg_squares.png` is the room after the fix.
+
+## Tables and sun rooms for the next far-field run (Dec 17)
+
+Marketing's check found the teacher's F field carries the soft shadow under the living room's coffee table, at depth 0.57, while the far model's doesn't, at 0.87. The procedural rooms rarely had a low, wide piece over the floor. The app also feeds the sun's bounce to the encoder as glowing sunlit voxels, which the network never trained on, and the glow around the sun patch is likely that leak. So the training rooms get tables and suns. Nothing was trained.
+
+### Tables
+
+`procgen.tables` stands 1 to 3 low, wide pieces on the floor of a wide or chairs room, each clear of everything by a voxel. A coffee table is a top on 4 legs. A low shelf is a top and a middle board on 2 side panels. A bench is a top on 2 side panels. The floor under each is partly open and partly shaded. Heights run from 3 to 8 voxels at 64³, footprints from 4 to 12 by 3 to 7 voxels, and each piece gets a random albedo, strongly colored a third of the time. `train_decoder.py --tables 0.5` gives half the wide and chairs rooms tables.
+
+### Sun rooms
+
+`procgen.sun` gives a room with a window a directional sun through it. It comes in through the window's wall from 20 to 55° up and up to 50° to either side. Its color runs from the app's warm sun toward white, and its size is the app's 4°. Its power is 1.5 to 4.5 times π times the room's brightest emission, around the app's default of 3, in the app's own units (`sunUniforms`). `--sun-rooms 0.3` gives a sun to 30% of the rooms with a window.
+
+How the teacher counts the sun, once each:
+
+- **Direct.** `reference.sun_light` adds the sun to the direct term, by cone shadow rays toward the sun's disk. A ray reaches the sun if it leaves the grid or hits sky: an emitting voxel that is no small light, like a window's panel. That is the app's `sunVisible` rule. The near field's `direct` part then holds the small lights and the sun, as the app's direct term does.
+- **Bounce.** `teacher_grid` passes the sun to `light_grid`'s `direct` hook, as it passes the small lights. So the teacher's one bounce includes the sunlit voxels: albedo/π times the sun's irradiance, averaged over each voxel's exposed faces, which is the app's `sunBounce`. That glow then reaches F through the merged level 0, and B through the near-field hits' bounce.
+- **Encoder input.** The encoder reads the scene's emission plus that same glow (`encoder_input`), the teacher's bounce of the sun alone (`sun_trace`). It stays out of the small-light set, as in the app.
+
+`LightRoom` traces the sun as one more light, at its own color and unit power, with the full room's sky. `lit` scales it to its power times π times the recolored room's brightest emission, so recoloring keeps the sun's share. Each light's trace runs with the other lights off, so the sky comes as its own mask, and the windows' panels still let the sun through. The symmetries turn the glow with the grids and mirror the sun's direction. The target needs neither, since it carries over as before.
+
+**The app has to follow, once a model trains on this.** The teacher's B already holds the sun's bounce, so the app must stop adding `sunEmission` to its near-field hits, or it counts the glow twice. The encoder's input keeps it. The app's `sunBounce` traces the 512³ fine grid from 16 points per face, while the teacher traces the 64³ grid from each face's center. They agree up to that.
+
+### Checks
+
+On a 64³ chairs room with a sun at power 2.85:
+
+- `LightRoom` at procgen's own colors gives the same target and glow as `Room`.
+- The split teacher's total matches the cascade-only teacher's: 1.000.
+- The sun makes the room 4.5 times brighter on average. The glow lights 2,264 voxels, up to 21.3, against the room's brightest emission of 14.8.
+
+With `--chairs 0.5 --tables 0.5 --sun-rooms 0.3`, 43% of rooms have tables and 7% a sun, since only chairs rooms have windows. A sun room's target takes 57 ms instead of 3 ms at 32,768 points and 36 rays, because the sun's shadow rays run in plain PyTorch. That adds about 4 ms to an average step, against the `_far` run's 163 ms. Tables cost nothing.
+
+`out/decoder/chairs_tables_sun_contact_sheet.png` shows 16 chairs rooms with tables and suns. `out/decoder/sun_room_teacher.png` is the teacher's picture of a sun room.
+
+### The proposed run
+
+```
+uv run python train_decoder.py train --arch perchannel --channel-start 2 --level0 one --chairs 0.5 --tables 0.5 --sun-rooms 0.3 --symmetries 4 --points 32768 --steps 40000 --target far --tag _far_sun
+```
