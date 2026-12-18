@@ -274,8 +274,10 @@ With indirect weights, `findSmallLights(every:)` takes every light. A light bigg
 
 | Direct rays | Direct light, rel L1 | Picture, rel L1 | Picture, first frame |
 |---|---|---|---|
-| 4 | 0.0096 | 0.0012 | 0.0250 |
-| 2 | 0.0118 | 0.0017 | 0.0253 |
+| 4 | 0.0069 | 0.0012 | 0.0250 |
+| 2 | 0.0093 | 0.0017 | 0.0253 |
+
+The direct-light column was first measured too early. The dumps then traced one frame from scratch, whatever `--frames` said, so they compared about one frame against another. Since Dec 18 a dump reads the history that `--frames` built and leaves it unchanged. The numbers above are after 32 frames, against 256 rays after 64 frames, and 256 rays after 32 frames sit at 0.0014 from that reference.
 
 2 rays are as clean as 4 once the denoiser has run, so an indirect model keeps the default 2. Its fresh points during a drag take twice the rays, not four times. The first-frame numbers don't exercise fresh points, so a moving piece's grain is unmeasured.
 

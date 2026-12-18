@@ -283,6 +283,11 @@ if offscreen {
     // The offscreen pictures' size, 960 by 720 unless --size W,H says otherwise.
     let size = arg("--size").map { $0.split(separator: ",").map { Int($0)! } } ?? [960, 720]
     let (W, H) = (size[0], size[1])
+    // The per-pixel dumps come after --frames frames, as --snapshot does, so the traced parts' history has settled.
+    // Each dump then draws one more frame of its own.
+    if ["--dump-hits", "--dump-E", "--dump-normals", "--dump-near", "--dump-direct"].contains(where: args.contains) {
+        for _ in 1..<max(r.snapshotFrames, 1) { _ = r.offscreen(.bgra8Unorm, width: W, height: H, mode: 0) }
+    }
     if let p = arg("--dump-hits") { write(r.dump(mode: 1, width: W, height: H), p) }
     if let p = arg("--dump-E") { write(r.dump(mode: 2, width: W, height: H), p) }
     if let p = arg("--dump-normals") { write(r.dump(mode: 3, width: W, height: H), p) }  // meshes only

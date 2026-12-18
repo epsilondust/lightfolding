@@ -798,11 +798,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         if lit && (u.far != 0 || u.contact == 1) {
             // A far-field model's traced parts first, or the contact rays, one thread per pixel.
-            // Only the shaded frames build on the history. The dump modes trace one fixed frame from scratch, so
-            // that demo/export.py check gets the same rays in each of its dumps.
+            // Only the shaded frames build on the history. A dump mode traces one fixed frame on top of the history
+            // the shaded frames left, if any, and leaves the history as it was. So demo/export.py check gets the
+            // same rays in each of its dumps, and after --frames frames those dumps are as settled as --snapshot.
             let places = scene.boxes.indices.map(place)
             let shaded = accumulate && u.mode == 0
-            if !shaded || places.count != historyBoxes.count { historyValid = false }
+            if !accumulate || places.count != historyBoxes.count { historyValid = false }
             // The space the moved pieces' boxes went through since the last frame: their old and new places.
             var lo = SIMD3<Float>(repeating: .infinity), hi = -lo
             if historyValid {
