@@ -516,3 +516,58 @@ Those points trace 4 times the rays, which count as 4 frames in the history and 
 The last frame of the drag is now at rel L1 0.0027 from the same view once the history has filled again, against 0.0136 before.
 
 At 1080p on an idle GPU, a frame of the smooth drag in `--bench` takes 18.3 ms, against 17.1 ms before. The still frame stays at 11.9 ms. The drag's cost depends on how much of the screen the moved piece and its shadow path cover.
+
+## Sunlight through the windows (Dec 17)
+
+The user wanted a hot, sharp, window-shaped patch of sun on the floor, with the rest of the room in soft light. It works in two parts: the direct sun, traced in the app, and its bounce, fed to the encoder as emission. No retraining.
+
+### The direct sun
+
+The sun is a direction and a power. `--sun az,el,power` sets them, with the azimuth from +x toward +z and the elevation in degrees. The power is the irradiance on a surface facing the sun, in multiples of π times the room's brightest emission, so 1 equals a whole hemisphere of the brightest sky. The default is `160,35,3`. It throws a patch through the window in the x = 15 wall onto the floor and the rug in front of it. `--no-sun` and the s key turn it off. It works for a far-field model with the fine grid only.
+
+At each mesh pixel, `traceNear` casts one ray toward the sun on the fine grid, from 1.5 fine voxels out along the normal, as the other rays start. The ray reaches the sun if it leaves the grid, or if it hits the sky: an emitting fine voxel that is not a small light. The sky panel sits right behind the windows. The pixel's cosine goes to its own texture, and the decoder adds cosine × the sun's irradiance to the small lights' light when it composes the far model's parts.
+
+The sun ray stays out of the history and the denoiser. It has no noise, being one ray along a fixed direction, so the patch's edge stays as sharp as the fine grid. It is traced on every frame, so a dragged piece's sun shadow keeps up exactly.
+
+### The bounce
+
+On each scene change, `sunBounce` gives each solid 64³ voxel the sun's light it reflects, as emission. Each of its faces that borders air and faces the sun casts 16 sun rays, from a 4 × 4 grid of points on the face. The voxel's radiance is albedo / π times the sun's irradiance, averaged over its open faces. Each face counts with its cosine and the share of its rays that reached the sun. A voxel that already emits gets none. The scene change stamps its own copy of the fine grid for this, since it runs on its own queue and can't read the frame's grid while a frame may be stamping it.
+
+The emission goes into the encoder's input, so the far model's fields carry the bounce. It also goes to the near-field rays, which add the hit voxel's bounce to its own emission. It does not go into the room's emission grid, so the small-light search never sees it.
+
+There is no double count on the patch by construction. Its points sit on the face of their own voxel, and that voxel lies behind them, so neither the near-field rays nor the model's hemisphere includes it. On the patch, the model's bounce is 2% of the irradiance there.
+
+The bounce follows a moved piece on whole-voxel steps, with the encoder, about 2 ms more per scene change.
+
+### Does the encoder respond in proportion?
+
+I dumped the irradiance with the bounce at 0, 0.5 and 1 times (`--bounce-gain`), and took out the traced near part, which is exactly linear.
+
+- The model's bounce over the whole picture: 1 times gives 1.92 times the 0.5 times result, against 2 for a linear response.
+- Per pixel, over the half of the pixels with the most bounce: median 1.87, 10th percentile 1.64, 90th percentile 2.20.
+
+So the response is close to proportional, slightly under. The bounce emission is about 0.86 times the room's brightest emission, inside the range training saw, since the floor's albedo and the sun's cosine bring the power down.
+
+### What looks wrong
+
+The model puts a glow on the floor around the patch. Within 20 pixels of the patch, its bounce doubles the irradiance (+103%), against +66% in the rest of the room. Floor points beside the patch shouldn't get much from an emitter in their own plane. So this is the model smearing the patch's emission sideways, not light that is really there. `out/demo/living_room_sun_bounce_parts.png` shows it: the traced near part on the left, the model's part on the right. Without a brute-force render I can't say how far off it is.
+
+### Pictures
+
+- `out/demo/living_room_sun_off.png`: no sun.
+- `out/demo/living_room_sun_direct.png`: the direct sun only (`--bounce-gain 0`).
+- `out/demo/living_room_sun_bounce.png`: the direct sun and its bounce.
+
+### Cost and checks
+
+At 1080p on an idle GPU:
+
+| Frame | Sun off | Sun on |
+|---|---|---|
+| Still | 12.0 ms | 14.1 ms |
+| Smooth drag | 18.3 ms | 20.6 ms |
+| During a scene change | 22.6 ms wall | 24.0 ms wall |
+
+The sun ray costs about 2.2 ms a frame, since it runs at every pixel on every frame. Keeping it in the history would save most of that.
+
+`export.py check` gives rel L1 0.0006 with the sun off, and 0.0001 with the direct sun but no bounce. With the bounce it can't be checked this way: the check's encoder runs from the scene dump, which has no sun emission.

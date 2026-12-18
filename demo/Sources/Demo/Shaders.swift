@@ -27,6 +27,9 @@ struct Uniforms {
     // The space the pieces moved through since the last frame, low and high corners in voxels, with moveLo.w 1
     // when one moved. Then the small lights' center, with their radius in w, or -1 without small lights.
     float4 moveLo, moveHi, light;
+    // The sun, for a far-field model on the fine grid: the direction toward it, with w 1 when it shines, then its
+    // irradiance on a surface facing it, in rgb.
+    float4 sun, sunE;
 };
 
 // The decoder MLP, as in train_decoder.Decoder.decode: 4 levels of 16 features read trilinearly at the point,
@@ -235,24 +238,38 @@ int3 fineHit(float3 a, float3 d, float len, texture3d<uint> fine, texture3d<uint
 // into room voxels the coarse pass left empty.
 // shortcut: src is read where the ray hit, unmoved, so a moved piece's own emission stays behind. No piece of the
 // living room emits; read it through the piece's shift if one ever does.
-float3 fineEmission(int3 hit, int k, texture3d<uint> src, texture3d<float> emission, texture3d<float> small) {
+// sunEmission is the sun's light that the hit's room voxel reflects, from sunBounce. It adds to any voxel's own.
+float3 fineEmission(int3 hit, int k, texture3d<uint> src, texture3d<float> emission, texture3d<float> small,
+                    texture3d<float> sunEmission) {
     int n = int(emission.get_width());
     int3 c = clamp(hit / k, 0, n - 1);
-    if (small.read(uint3(c)).r > 0.5 || (src.read(uint3(hit)).r & 128) == 0) return 0;
+    float3 bounce = sunEmission.read(uint3(c)).rgb;
+    if (small.read(uint3(c)).r > 0.5 || (src.read(uint3(hit)).r & 128) == 0) return bounce;
     float3 own = emission.read(uint3(c)).rgb, best = own;
-    if (any(own > 0)) return own;
+    if (any(own > 0)) return own + bounce;
     for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
         int3 v = c + int3(x, y, z);
         if (any(v < 0) || any(v >= n) || small.read(uint3(v)).r > 0.5) continue;
         float3 e = emission.read(uint3(v)).rgb;
         if (e.x + e.y + e.z > best.x + best.y + best.z) best = e;
     }
-    return best;
+    return best + bounce;
+}
+
+// Whether the sun reaches p, with normal nr, on the fine grid: one ray toward it, from 1.5 fine voxels out along
+// the normal, as the other rays start. It gets there if it leaves the grid, or if it reaches the sky: an emitting
+// fine voxel that is not a small light, like the sky panel behind the windows.
+float sunVisible(float3 p, float3 nr, float3 L, texture3d<uint> fine, texture3d<uint> mask, texture3d<uint> coarse,
+                 int k, texture3d<uint> src, texture3d<float> small) {
+    int nf = 2 * int(fine.get_width());
+    int3 hit = fineHit((p + 1.5 / float(k) * nr) * float(k), L, 2 * float(nf), fine, mask, coarse);
+    if (hit.x < 0) return 1;
+    return (src.read(uint3(hit)).r & 128) != 0 && small.read(uint3(hit / k)).r < 0.5 ? 1 : 0;
 }
 
 float4 fineNear(float3 o, float3 nr, int K, thread uint& st, texture3d<uint> fine, texture3d<uint> mask,
                 texture3d<uint> coarse, int k,
-                texture3d<uint> src, texture3d<float> emission, texture3d<float> small) {
+                texture3d<uint> src, texture3d<float> emission, texture3d<float> small, texture3d<float> sunEmission) {
     float3 a = (o + 1.5 / float(k) * nr) * float(k);
     float3 t = normalize(cross(nr, abs(nr.x) < 0.9 ? float3(1, 0, 0) : float3(0, 1, 0)));
     float3 b = cross(nr, t);
@@ -266,7 +283,7 @@ float4 fineNear(float3 o, float3 nr, int K, thread uint& st, texture3d<uint> fin
         float3 d = r * cos(phi) * t + r * sin(phi) * b + sqrt(max(1 - u1, 0.0)) * nr;
         int3 hit = fineHit(a, d, 4.0 * float(k), fine, mask, coarse);
         if (hit.x < 0) escaped += 1;
-        else emit += fineEmission(hit, k, src, emission, small);
+        else emit += fineEmission(hit, k, src, emission, small, sunEmission);
     }
     return float4(emit * M_PI_F / float(K), escaped / float(K));
 }
@@ -458,6 +475,54 @@ kernel void stamp(constant StampArgs& s [[buffer(0)]], constant GpuBox* boxes [[
     }
 }
 
+// The sun's light that each room voxel reflects, as emission: for the encoder's input, so the far-field model
+// carries the bounce off the sunlit patch, and for the near-field rays. Each face of a solid voxel that borders
+// air and faces the sun casts 16 sun rays on the fine grid, from a 4 x 4 grid of points on the face. The voxel's
+// radiance is albedo / pi times the sun's irradiance, averaged over its open faces, each face weighted by its
+// cosine and the share of its rays that reach the sun. A voxel that already emits gets none.
+// The patch's own surface gets its sun directly, from traceNear: its voxel lies behind the face its points sit
+// on, so neither the near-field rays nor the model count it.
+struct BounceArgs { float4 sun, sunE; float scale, gain; int k, writeInput; };
+
+kernel void sunBounce(constant BounceArgs& b [[buffer(0)]], device float* input [[buffer(1)]],
+                      texture3d<float> albedo [[texture(0)]], texture3d<float> emission [[texture(1)]],
+                      texture3d<float> small [[texture(2)]], texture3d<uint> fine [[texture(3)]],
+                      texture3d<uint> mask [[texture(4)]], texture3d<uint> coarse [[texture(5)]],
+                      texture3d<uint> src [[texture(6)]], texture3d<float, access::write> out [[texture(7)]],
+                      uint3 g [[thread_position_in_grid]]) {
+    int n = int(albedo.get_width());
+    if (any(int3(g) >= n)) return;
+    float4 a = albedo.read(g);
+    float sum = 0;
+    int open = 0;
+    if (b.sun.w > 0 && a.a > 0.5 && all(emission.read(g).rgb == 0)) {
+        for (int f = 0; f < 6; f++) {
+            int ax = f / 2;
+            int3 dir = 0;
+            dir[ax] = (f & 1) ? 1 : -1;
+            int3 v = int3(g) + dir;
+            if (any(v < 0) || any(v >= n) || albedo.read(uint3(v)).a > 0.5) continue;
+            open++;
+            float c = dot(float3(dir), b.sun.xyz);
+            if (c <= 0) continue;
+            float lit = 0;
+            for (int i = 0; i < 16; i++) {
+                float3 p = float3(g) + 0.5 + 0.5 * float3(dir);
+                p[(ax + 1) % 3] += (float(i % 4) + 0.5) / 4 - 0.5;
+                p[(ax + 2) % 3] += (float(i / 4) + 0.5) / 4 - 0.5;
+                lit += sunVisible(p, float3(dir), b.sun.xyz, fine, mask, coarse, b.k, src, small);
+            }
+            sum += c * lit / 16;
+        }
+    }
+    float3 e = open > 0 ? b.gain * a.rgb * b.sunE.rgb * sum / (M_PI_F * float(open)) : 0;
+    out.write(float4(e, 0), g);
+    if (b.writeInput && any(e > 0)) {
+        uint m = uint(n * n * n), v = (g.x * uint(n) + g.y) * uint(n) + g.z;
+        input[v] += e.r / b.scale; input[m + v] += e.g / b.scale; input[2 * m + v] += e.b / b.scale;
+    }
+}
+
 // One triangle that covers the screen.
 vertex VOut fullscreen(uint vid [[vertex_id]]) {
     float2 p = float2((vid << 1) & 2, vid & 2);
@@ -550,6 +615,7 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
                          texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
                          array<texture3d<float>, 16> feats [[texture(2)]], texture2d<float, access::write> irradiance [[texture(18)]],
                          texture2d<float> nearTex [[texture(19)]], texture2d<float> directTex [[texture(20)]],
+                         texture2d<float> sunTex [[texture(23)]],
                          texture3d<float> albedo [[texture(21)]], texture3d<float> emission [[texture(22)]],
                          uint2 tileId [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
@@ -611,7 +677,7 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     // A far-field model's E so far is its field F.
-    if (u.far && diffuse) E = composeFar(nearTex.read(px), directTex.read(px).rgb, E, Bf);
+    if (u.far && diffuse) E = composeFar(nearTex.read(px), directTex.read(px).rgb + sunTex.read(px).r * u.sunE.rgb, E, Bf);
     // The contact trial: a full model's irradiance darkened by the contact rays' visibility.
     if (u.contact && !u.far && diffuse) E *= nearTex.read(px).w;
     if (inside) irradiance.write(float4(E, 1), px);
@@ -628,6 +694,7 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
                                    texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
                                    array<texture3d<float>, 16> feats [[texture(2)]], texture2d<float, access::write> irradiance [[texture(18)]],
                                    texture2d<float> nearTex [[texture(19)]], texture2d<float> directTex [[texture(20)]],
+                         texture2d<float> sunTex [[texture(23)]],
                                    texture3d<float> albedo [[texture(21)]], texture3d<float> emission [[texture(22)]],
                                    uint2 tileId [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
@@ -684,7 +751,7 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (u.far && diffuse) E = composeFar(nearTex.read(px), directTex.read(px).rgb, E, Bf);
+    if (u.far && diffuse) E = composeFar(nearTex.read(px), directTex.read(px).rgb + sunTex.read(px).r * u.sunE.rgb, E, Bf);
     // The contact trial: a full model's irradiance darkened by the contact rays' visibility.
     if (u.contact && !u.far && diffuse) E *= nearTex.read(px).w;
     if (inside) irradiance.write(float4(E, 1), px);
@@ -723,10 +790,17 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
                       texture2d<float> histNearIn [[texture(11)]], texture2d<float> histDirectIn [[texture(12)]],
                       texture2d<float> histPosIn [[texture(13)]], texture2d<float, access::write> histNearOut [[texture(14)]],
                       texture2d<float, access::write> histDirectOut [[texture(15)]],
-                      texture2d<float, access::write> histPosOut [[texture(16)]], uint2 px [[thread_position_in_grid]]) {
+                      texture2d<float, access::write> histPosOut [[texture(16)]],
+                      texture3d<float> sunEmission [[texture(17)]], texture2d<float, access::write> sunTex [[texture(18)]],
+                      uint2 px [[thread_position_in_grid]]) {
     if (px.x >= nearTex.get_width() || px.y >= nearTex.get_height()) return;
     float4 P = gpos.read(px), N = gnrm.read(px);
-    if (P.w != 1) { nearTex.write(0, px); directTex.write(0, px); histPosOut.write(0, px); return; }
+    if (P.w != 1) { nearTex.write(0, px); directTex.write(0, px); histPosOut.write(0, px); sunTex.write(0, px); return; }
+    // The sun, traced at every point on every frame, with no history and no denoiser, so its patch keeps a sharp
+    // edge. It has no noise to hide: one ray along a fixed direction. sunTex gets the cosine where it reaches.
+    float3 ns = normalize(N.xyz);
+    float cs = u.far && u.sun.w > 0 && u.fine > 0 ? dot(ns, u.sun.xyz) : 0;
+    sunTex.write(cs > 0 ? cs * sunVisible(P.xyz, ns, u.sun.xyz, fine, fineMask, fineCoarse, u.fine, fineSource, small) : 0, px);
     // A point whose traced parts a moved piece may have changed starts over, with 4 times the rays, so the
     // pixels around a dragged piece stay about as clean as before the history. The rest keep their history.
     bool fresh = u.moveLo.w > 0 && touchedByMove(P.xyz, u);
@@ -760,7 +834,7 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
     uint st = pcg(px.x + 8192 * px.y + pcg(uint(u.seed)));
     // On the fine grid the rays start from the mesh point itself, as mesh_picture's do, and follow the pieces'
     // fine shapes. Without one they start from the snapped point on the room's own grid, so shadows are voxel-shaped.
-    float4 near = u.fine > 0 ? fineNear(P.xyz, nr, K, st, fine, fineMask, fineCoarse, u.fine, fineSource, emission, small)
+    float4 near = u.fine > 0 ? fineNear(P.xyz, nr, K, st, fine, fineMask, fineCoarse, u.fine, fineSource, emission, small, sunEmission)
                              : nearField(q, nr, K, st, albedo, emission, small, int(u.n));
     float4 direct = 0;
     // The contact trial for a full model, which already learned the near field's light, keeps only the visibility.
@@ -864,7 +938,8 @@ kernel void denoiseNear(constant Uniforms& u [[buffer(0)]], constant int2& pass 
 fragment float4 shadeMesh(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]],
                           texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
                           texture2d<float> galbedo [[texture(18)]], texture2d<float> irradiance [[texture(19)]],
-                          texture2d<float> nearTex [[texture(20)]], texture2d<float> directTex [[texture(21)]]) {
+                          texture2d<float> nearTex [[texture(20)]], texture2d<float> directTex [[texture(21)]],
+                          texture2d<float> sunTex [[texture(22)]]) {
     uint2 px = uint2(in.pos.xy);
     float4 P = gpos.read(px), N = gnrm.read(px);
     float3 a = galbedo.read(px).rgb;
@@ -875,7 +950,7 @@ fragment float4 shadeMesh(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)
     // A far-field model's traced parts, for demo/export.py check: the hits' emission and the share of rays out,
     // then the small lights' light.
     if (u.mode == 4) return nearTex.read(px);
-    if (u.mode == 5) return directTex.read(px);
+    if (u.mode == 5) return float4(directTex.read(px).rgb + sunTex.read(px).r * u.sunE.rgb, 0);  // the sun's too
     float3 E = diffuse && u.lit ? irradiance.read(px).rgb : 0;
     if (u.mode == 2) return float4(E, 1);
     if (P.w == 0) return float4(0.02, 0.02, 0.025, 1);

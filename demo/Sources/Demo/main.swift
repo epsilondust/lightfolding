@@ -50,6 +50,7 @@ final class RoomView: MTKView {
         case "c": renderer.contact.toggle()
         case "d": renderer.denoise.toggle()
         case "t": renderer.accumulate.toggle()
+        case "s": renderer.sunOn.toggle(); renderer.sceneChanged()
         default: super.keyDown(with: e)
         }
     }
@@ -103,9 +104,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self else { return }
             let r = self.renderer!
-            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   scene change %.2f ms   exposure %.2f (- =)   contact %@ (c)   denoise %@ (d)   history %@ (t)",
+            self.label.stringValue = String(format: "%d^3   frame %.2f ms   decoder pass %.2f ms (GPU)   scene change %.2f ms   exposure %.2f (- =)   contact %@ (c)   denoise %@ (d)   history %@ (t)   sun %@ (s)",
                                             r.scene.n, r.frameMs, r.gpuMs, r.encoderMs, r.exposure, r.contact ? "on" : "off", r.denoise ? "on" : "off",
-                                            r.accumulate ? "on" : "off")
+                                            r.accumulate ? "on" : "off", r.sunOn ? "on" : "off")
         }
     }
 
@@ -145,6 +146,13 @@ func makeRenderer(_ device: MTLDevice) throws -> Renderer {
     if args.contains("--no-accumulate") { r.accumulate = false }
     if let x = arg("--frames") { r.snapshotFrames = Int(x)! }
     if let x = arg("--denoise-passes") { r.denoisePasses = max(Int(x)!, 2) }
+    // The sun through the windows: azimuth and elevation in degrees, and power. See Renderer.sunAngles.
+    if let x = arg("--sun") {
+        let v = x.split(separator: ",").map { Float($0)! }
+        (r.sunAngles, r.sunPower) = (SIMD2(v[0], v[1]), v[2])
+    }
+    if args.contains("--no-sun") { r.sunOn = false }
+    if let x = arg("--bounce-gain") { r.bounceGain = Float(x)! }
     if let f = arg("--fine") { try r.loadFine(path: f) }
     r.upload()  // again, now that the weights are in: this runs the encoder
     return r

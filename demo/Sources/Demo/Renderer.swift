@@ -37,6 +37,7 @@ struct Uniforms {
     var sel = SIMD4<Float>(0, 1, 0, 0)  // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
     var prevEye = SIMD4<Float>(), prevForward = SIMD4<Float>(), prevRight = SIMD4<Float>(), prevUp = SIMD4<Float>()
     var moveLo = SIMD4<Float>(), moveHi = SIMD4<Float>(), light = SIMD4<Float>(0, 0, 0, -1)
+    var sun = SIMD4<Float>(), sunE = SIMD4<Float>()
     init(_ c: Camera, n: Int, aspect: Float, scale: Float) {
         let (f, r, u) = c.basis
         eye = c.eye; self.n = Float(n); forward = f; tanHalfFov = tan(c.fovY / 2); right = r; self.aspect = aspect; up = u
@@ -116,6 +117,24 @@ final class Renderer: NSObject, MTKViewDelegate {
     var exposure: Float = 1
     var camera: Camera
     var albedo: MTLTexture!
+    /// The sun's light that each room voxel reflects, from sunBounce, as the front set has it.
+    var sunEmission: MTLTexture?
+    /// Sunlight through the windows, for a far-field model on the fine grid. sunAngles is the direction toward
+    /// the sun: azimuth from +x toward +z, and elevation, in degrees. sunPower is its irradiance on a surface
+    /// facing it, in multiples of pi times the room's brightest emission: 1 is a whole hemisphere of the
+    /// brightest sky. --sun az,el,power sets them, and --no-sun and the s key turn it off. The default throws a
+    /// patch through the window in the x = 15 wall onto the floor. bounceGain scales the sun's bounce emission,
+    /// for checking the encoder's response.
+    var sunAngles = SIMD2<Float>(160, 35), sunPower: Float = 3, sunOn = true, bounceGain: Float = 1
+    static let sunColor = SIMD3<Float>(1, 0.9, 0.75)
+    /// The sun's direction, with w 1 when it shines, and its irradiance, for a room whose brightest emission is scale.
+    func sunUniforms(scale: Float) -> (SIMD4<Float>, SIMD4<Float>) {
+        let az = sunAngles.x * .pi / 180, el = sunAngles.y * .pi / 180
+        let L = SIMD3<Float>(cos(el) * cos(az), sin(el), cos(el) * sin(az))
+        let on = sunOn && weights?.target == "far" && fineSource != nil
+        return (SIMD4(L, on ? 1 : 0), SIMD4(Renderer.sunColor * sunPower * .pi * scale, 0))
+    }
+    var sunTex: MTLTexture?  // traceNear's sun cosine per pixel, at the size of the last frame
     var emission: MTLTexture!
     let encodeQueue: MTLCommandQueue  // its own queue, so scene changes run beside the frames instead of before them
     let stampPipeline: MTLComputePipelineState
@@ -179,6 +198,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     var fineSource: MTLTexture?, fineGrid: MTLTexture?, fineMask: MTLTexture?, fineCoarse: MTLTexture?
     var fineShift: [SIMD4<Int32>] = []
     let stampFinePipeline: MTLComputePipelineState, maskFinePipeline: MTLComputePipelineState
+    let sunBouncePipeline: MTLComputePipelineState
+    /// The fine grid and masks again, stamped by each scene change for sunBounce. The scene change runs on its
+    /// own queue, so it can't read the frame's grid while a frame may be stamping it.
+    var bounceFine: MTLTexture?, bounceMask: MTLTexture?, bounceCoarse: MTLTexture?
     var irradiance: MTLTexture?  // decodePixels' output, at the size of the last frame
     lazy var packedMLP: (weights: MTLBuffer, biases: MTLBuffer)? = weights.map(packMLP)
     var gbuffer: [MTLTexture] = []  // point, normal and albedo, then depth, at the size of the last frame
@@ -218,6 +241,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         denoisePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "denoiseNear")!)
         stampFinePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "stampFine")!)
         maskFinePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "maskFine")!)
+        sunBouncePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "sunBounce")!)
         if let p = scene.meshPrefix { mesh = try RoomMesh(device: device, prefix: p) }
         encodeQueue = device.makeCommandQueue()!
         self.scene = scene
@@ -269,17 +293,31 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setBuffers([room.emission, room.albedo, room.sprites], offsets: [0, 0, 0], range: 3..<6)
         enc.setTextures([set.albedo, set.emission], range: 0..<2)
         enc.dispatchThreads(MTLSize(width: n, height: n, depth: n), threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
+        if let src = fineSource, let fine = bounceFine, let mask = bounceMask, let coarse = bounceCoarse, let small = smallMask {
+            // The sun's bounce, from the pieces' current places on the fine grid, into the encoder's input. It
+            // runs on every scene change, so it follows a moved piece, and writes zeros when the sun is off.
+            encodeFineStamp(enc, shift: fineShifts(), fine: fine, mask: mask, coarse: coarse)
+            let (sun, sunE) = sunUniforms(scale: newScale)
+            var b = BounceArgs(sun: sun, sunE: sunE, scale: newScale, gain: bounceGain, k: Int32(src.width / n),
+                               writeInput: useEncoder ? 1 : 0)
+            enc.setComputePipelineState(sunBouncePipeline)
+            enc.setBytes(&b, length: MemoryLayout<BounceArgs>.stride, index: 0)
+            enc.setBuffer(encoder?.inputBuffer ?? device.makeBuffer(length: 16), offset: 0, index: 1)
+            enc.setTextures([set.albedo, set.emission, small, fine, mask, coarse, src, set.sun], range: 0..<8)
+            enc.dispatchThreads(MTLSize(width: n, height: n, depth: n), threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
+        }
         enc.endEncoding()
         if useEncoder { encoder!.encode(to: cb, into: set.features) }
         // MPSGraph spreads its work over command buffers of its own, so their GPU timestamps miss most of it.
         // The time from the request to the finished work is what a drag feels, so that is what gets reported.
         let finish = { [unowned self] in
             // The finished set goes to the front, and the old front becomes the next back set.
-            let old = (albedo, emission, features)
-            (albedo, emission, scale) = (set.albedo, set.emission, newScale)
+            let old = (albedo, emission, features, sunEmission)
+            (albedo, emission, scale, sunEmission) = (set.albedo, set.emission, newScale, set.sun)
             if useEncoder { features = set.features }
             if let a = old.0, let e = old.1 {
-                back = Volume(albedo: a, emission: e, features: useEncoder && old.2.count == 16 ? old.2 : makeFeatures(n))
+                back = Volume(albedo: a, emission: e, features: useEncoder && old.2.count == 16 ? old.2 : makeFeatures(n),
+                              sun: old.3 ?? zeroGrid(n))
             } else {
                 back = makeSet(n)  // the first build: there was no front set to reuse
             }
@@ -301,6 +339,40 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
         cb.commit()
+    }
+
+    /// Each piece's shift on the fine grid, in fine voxels, to the nearest fine voxel, with w 1 for a piece that moved.
+    func fineShifts() -> [SIMD4<Int32>] {
+        let k = Float(fineSource!.width / scene.n)
+        return scene.boxes.indices.map { i in
+            let s = SIMD3<Int32>((place(i) * k).rounded(.toNearestOrAwayFromZero))
+            return SIMD4(s, s == .zero ? 0 : 1)
+        }
+    }
+
+    /// The fine grid with each piece moved by shift, from fineSource, then its two masks.
+    func encodeFineStamp(_ enc: MTLComputeCommandEncoder, shift: [SIMD4<Int32>], fine: MTLTexture, mask: MTLTexture, coarse: MTLTexture) {
+        var shift = shift
+        enc.setComputePipelineState(stampFinePipeline)
+        enc.setBytes(&shift, length: MemoryLayout<SIMD4<Int32>>.stride * max(shift.count, 1), index: 0)
+        var moved = shift.indices.filter { shift[$0].w == 1 }.map(Int32.init)
+        var count = Int32(moved.count)
+        enc.setBytes(&count, length: 4, index: 1)
+        enc.setBytes(&moved, length: 4 * max(moved.count, 1), index: 2)
+        enc.setTextures([fineSource!, fine], range: 0..<2)
+        enc.dispatchThreads(MTLSize(width: fine.width, height: fine.width, depth: fine.width),
+                            threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 4))
+        enc.setComputePipelineState(maskFinePipeline)
+        var b = Int32(fine.width / mask.width)
+        enc.setBytes(&b, length: 4, index: 0)
+        enc.setTextures([fine, mask], range: 0..<2)
+        enc.dispatchThreads(MTLSize(width: mask.width, height: mask.width, depth: mask.width),
+                            threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
+        b = Int32(mask.width / coarse.width)
+        enc.setBytes(&b, length: 4, index: 0)
+        enc.setTextures([mask, coarse], range: 0..<2)
+        enc.dispatchThreads(MTLSize(width: coarse.width, height: coarse.width, depth: coarse.width),
+                            threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
     }
 
     /// For a drag: rebuild as soon as the GPU is free, from the latest scene.
@@ -326,7 +398,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if !busy { upload(wait: false) }
     }
 
-    struct Volume { var albedo: MTLTexture; var emission: MTLTexture; var features: [MTLTexture] }
+    struct Volume { var albedo: MTLTexture; var emission: MTLTexture; var features: [MTLTexture]; var sun: MTLTexture }
     var back: Volume?
     var busy = false, dirty = false
 
@@ -354,7 +426,21 @@ final class Renderer: NSObject, MTKViewDelegate {
             d.storageMode = .private
             return device.makeTexture(descriptor: d)!
         }
-        return Volume(albedo: grid(), emission: grid(), features: makeFeatures(n))
+        return Volume(albedo: grid(), emission: grid(), features: makeFeatures(n), sun: zeroGrid(n))
+    }
+
+    /// A 3D grid of zeros, for the sun's emission until sunBounce writes it, or when there is no sun.
+    func zeroGrid(_ n: Int) -> MTLTexture {
+        let d = MTLTextureDescriptor()
+        d.textureType = .type3D
+        d.pixelFormat = .rgba32Float
+        d.width = n; d.height = n; d.depth = n
+        d.usage = [.shaderRead, .shaderWrite]
+        let t = device.makeTexture(descriptor: d)!
+        let zeros = [Float](repeating: 0, count: 4 * n * n * n)
+        t.replace(region: MTLRegionMake3D(0, 0, 0, n, n, n), mipmapLevel: 0, slice: 0, withBytes: zeros,
+                  bytesPerRow: 16 * n, bytesPerImage: 16 * n * n)
+        return t
     }
 
     /// reference.small_lights on the CPU, for a far-field model, whose lighting samples them directly:
@@ -439,6 +525,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // 512^3 that measured faster than 8, one voxel of the room, or 2. The coarse mask's blocks are 16 fine voxels.
         precondition(nf % 16 == 0)
         (fineSource, fineGrid, fineMask, fineCoarse) = (t, grid(nf / 2), grid(nf / 4), grid(nf / 16))
+        (bounceFine, bounceMask, bounceCoarse) = (grid(nf / 2), grid(nf / 4), grid(nf / 16))
     }
 
     func featureSizes(_ n: Int) -> [Int] { weights?.featureSizes(n) ?? (0..<16).map { n >> ($0 / 4) } }
@@ -540,6 +627,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             d.usage = [.shaderRead, .shaderWrite]
             d.storageMode = .private
             irradiance = device.makeTexture(descriptor: d)!
+            sunTex = device.makeTexture(descriptor: d)!
             nearTex = device.makeTexture(descriptor: d)!
             directTex = device.makeTexture(descriptor: d)!
             let pair = [device.makeTexture(descriptor: d)!, device.makeTexture(descriptor: d)!]
@@ -579,38 +667,15 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.drawPrimitives(type: .triangle, vertexStart: d.first, vertexCount: d.count)
         }
         enc.endEncoding()
-        if lit && (u.far == 1 || u.contact == 1), let src = fineSource, let fine = fineGrid, let mask = fineMask, let coarse = fineCoarse {
+        if lit && (u.far == 1 || u.contact == 1), fineSource != nil, let fine = fineGrid, let mask = fineMask, let coarse = fineCoarse {
             // The fine grid with each piece moved by as much as its box, then its mask, in the frame's own
             // command buffer, so the near-field and shadow rays move with the meshes. About 1 ms, on frames where a piece moved,
             // which during a drag is most frames: a piece moves by the nearest fine voxel, an eighth of a voxel.
-            var k = Int32(src.width / scene.n), count = Int32(scene.boxes.count)
-            var shift = scene.boxes.indices.map { i -> SIMD4<Int32> in
-                let s = SIMD3<Int32>((place(i) * Float(k)).rounded(.toNearestOrAwayFromZero))
-                return SIMD4(s, s == .zero ? 0 : 1)
-            }
+            let shift = fineShifts()
             if shift != fineShift {
                 fineShift = shift
                 let enc = cb.makeComputeCommandEncoder()!
-                enc.setComputePipelineState(stampFinePipeline)
-                enc.setBytes(&shift, length: MemoryLayout<SIMD4<Int32>>.stride * max(shift.count, 1), index: 0)
-                var moved = shift.indices.filter { shift[$0].w == 1 }.map(Int32.init)
-                count = Int32(moved.count)
-                enc.setBytes(&count, length: 4, index: 1)
-                enc.setBytes(&moved, length: 4 * max(moved.count, 1), index: 2)
-                enc.setTextures([src, fine], range: 0..<2)
-                enc.dispatchThreads(MTLSize(width: fine.width, height: fine.width, depth: fine.width),
-                                    threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 4))
-                enc.setComputePipelineState(maskFinePipeline)
-                var b = Int32(fine.width / mask.width)
-                enc.setBytes(&b, length: 4, index: 0)
-                enc.setTextures([fine, mask], range: 0..<2)
-                enc.dispatchThreads(MTLSize(width: mask.width, height: mask.width, depth: mask.width),
-                                    threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
-                b = Int32(mask.width / coarse.width)
-                enc.setBytes(&b, length: 4, index: 0)
-                enc.setTextures([mask, coarse], range: 0..<2)
-                enc.dispatchThreads(MTLSize(width: coarse.width, height: coarse.width, depth: coarse.width),
-                                    threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
+                encodeFineStamp(enc, shift: shift, fine: fine, mask: mask, coarse: coarse)
                 enc.endEncoding()
             }
         }
@@ -632,6 +697,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.moveLo = lo.x <= hi.x ? SIMD4(lo, 1) : .zero
             u.moveHi = lo.x <= hi.x ? SIMD4(hi, 0) : .zero
             u.light = lightSphere
+            (u.sun, u.sunE) = sunUniforms(scale: scale)
             historyBoxes = places
             u.history = historyValid ? historyFrames : 0
             (u.prevEye, u.prevForward, u.prevRight, u.prevUp) = prevCamera
@@ -643,6 +709,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             t.setBuffer(facesBuffer ?? device.makeBuffer(length: 36), offset: 0, index: 1)
             t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask ?? albedo, nearTex, directTex, fineGrid ?? albedo, fineMask ?? albedo, fineSource ?? albedo, fineCoarse ?? albedo], range: 0..<11)
             t.setTextures(Array(history[last..<last + 3] + history[next..<next + 3]), range: 11..<17)
+            t.setTextures([sunEmission ?? zeroGrid(1), sunTex], range: 17..<19)
             t.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
             if denoise {
                 t.setComputePipelineState(denoisePipeline)
@@ -676,6 +743,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             c.setTextures([gbuffer[0], gbuffer[1]], range: 0..<2)
             c.setTextures(features, range: 2..<18)
             c.setTexture(irradiance, index: 18)
+            c.setTexture(sunTex, index: 23)
             c.setTextures([nearTex, directTex, albedo, emission], range: 19..<23)
             c.dispatchThreadgroups(MTLSize(width: (w + 7) / 8, height: (h + 3) / 4, depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
@@ -688,7 +756,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         shade.setFragmentTexture(gbuffer[1], index: 1)
         shade.setFragmentTexture(gbuffer[2], index: 18)
         shade.setFragmentTexture(irradiance, index: 19)
-        shade.setFragmentTextures([nearTex, directTex], range: 20..<22)
+        shade.setFragmentTextures([nearTex, directTex, sunTex], range: 20..<23)
         shade.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         shade.endEncoding()
     }
@@ -792,4 +860,9 @@ struct StampArgs {
 
 struct GpuBox {
     var lo = SIMD4<Float>(), hi = SIMD4<Float>(), albedo = SIMD4<Float>(), emission = SIMD4<Float>(), sprite = SIMD4<Int32>(-1, 0, 0, 0)
+}
+
+/// Must match BounceArgs in Shaders.swift.
+struct BounceArgs {
+    var sun: SIMD4<Float>, sunE: SIMD4<Float>, scale: Float, gain: Float, k: Int32, writeInput: Int32
 }
