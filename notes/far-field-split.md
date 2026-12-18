@@ -875,3 +875,41 @@ The trainer's 0.427 and 0.92 are a picture score on `living_room_64.npz` without
 `out/demo/living_room_far_vs_far_sun.png` shows both models with the sun on, `_far` on the left. `_far_sun` is dimmer away from the sun patch. It also puts a reddish glow on the right-hand wall and on the ground outside the room's corner.
 
 Frame times at 1080p are the same for both: 12.21 ms on a still frame and 19.55 ms during a smooth drag for `_far_sun`, against 12.24 ms and 19.56 ms for `_far`.
+
+## Cornell's split: which field lost the light (Dec 18)
+
+`_far_sun` lights Cornell at 0.47 brightness, against `_far`'s 1.30. Cornell's ceiling panel is too big for `small_lights`, so none of its light is traced as direct light. Its light on the floor has to come through F. This section checks which field lost it. Inference only, no training.
+
+### How it was measured
+
+For the teacher, V F is the near field's `far` part and (1 − V) B is its `bounce` part, from 256 rays. For each model, F and B come from the decoder, and V is traced with its own 256 rays, as `predict` does.
+
+- **Picture:** `out/decoder/cornell_far_split_fields.png`. The top row is V F, and the bottom row is (1 − V) B. The columns are the teacher, `_far` and `_far_sun`. All six tiles share one exposure, set by the teacher's V F.
+- **Means:** each region is the room's outermost layer of faces with that normal, with 16 points per face. The output is in `out/decoder/cornell_far_split_fields.txt`.
+
+### Results
+
+The model columns are ratios to the teacher's mean.
+
+| Region | Teacher V F | Teacher (1 − V) B | V | `_far` V F | `_far` (1 − V) B | `_far_sun` V F | `_far_sun` (1 − V) B |
+|---|---|---|---|---|---|---|---|
+| Floor | 0.493 | 0.0037 | 0.93 | 0.27× | 1.03× | **0.05×** | 0.32× |
+| Ceiling | 0.328 | 0.0027 | 0.96 | 2.49× | 4.02× | 1.06× | 1.14× |
+| Back wall | 0.664 | 0.0067 | 0.94 | 1.25× | 1.59× | 0.46× | 0.38× |
+
+### What it shows
+
+- **F lost the light.** In the teacher, B is about 1% of F in all three regions. So B can't explain a change in brightness, however wrong it is. The loss is in V F.
+- **The floor is where it went.** `_far_sun` gives the floor 5% of the teacher's V F. The floor is dark in the picture's top right tile.
+- **`_far` was wrong in the same place.** It also gives the floor too little, 27% of the teacher's. It made up for that with a ceiling 2.5 times too bright and a back wall 25% too bright. Those overshoots are what made its Cornell brightness 1.30. `_far_sun` lost the overshoots and lost more of the floor.
+- **The ceiling is right in `_far_sun`.** It is at 1.06× in V F, where `_far` was at 2.49×.
+
+### Against the leading guess
+
+The leading guess was that the sun loss scale makes indoor light count for little in sun rooms, which would show up as F being short.
+
+The numbers fit that in part. In `_far_sun`, F is the field that's short, and it's short on the floor and the back wall.
+
+They don't fit it all the way. The floor's F was already at 27% in `_far`, which had no sun rooms and no new loss scale. So the main fault comes before the sun change: the model doesn't carry a large ceiling panel's light down to the floor through F. Training on sun rooms made that worse. It also removed the ceiling overshoot that had been hiding the fault.
+
+Whether the loss scale caused the extra loss, or the sun rooms themselves did, these numbers can't say. Separating the two would need a run with sun rooms on the old scale, or the new scale without sun rooms.
