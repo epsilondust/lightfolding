@@ -22,7 +22,8 @@ struct Uniforms {
     int history;                    // frames the traced parts average over, or 0 to drop the history, see traceNear
     int sunHits;                    // 1 to add the sun's bounce to near-field hits, 0 for a model that learned it
     int lights;                     // the lights in the lights buffer, for an indirect model's directLights
-    float4 sel;                     // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
+    float4 sel;                     // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier;
+                                    // z and w: 1 to show the direct and the indirect light, 0 to leave it out
     // The last frame's camera, for finding where a point was on screen: eye, then forward with tanHalfFov in w,
     // right with aspect in w, and up.
     float4 prevEye, prevForward, prevRight, prevUp;
@@ -537,6 +538,13 @@ float3 composeFar(float4 near, float3 direct, float3 F, float3 B) {
     return near.xyz + direct + near.w * F + (1 - near.w) * B;
 }
 
+// composeFar with the demo's keys, which show the direct or the indirect light alone. The direct part is the traced
+// direct light. Everything else is indirect: the near hits (their glow, or a far model's big lights and sun bounce)
+// and the model's fields.
+float3 composeShown(float4 near, float3 direct, float3 F, float3 B, constant Uniforms& u) {
+    return u.sel.z * direct + u.sel.w * composeFar(near, 0, F, B);
+}
+
 
 // reference.py's tonemap: exposure, extended Reinhard on the largest channel with white 20, gamma 1/2.2.
 float3 tonemap(float3 x) {
@@ -887,7 +895,7 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
     }
     // A far-field model's E so far is its field F. An indirect model (far 2) has no B: its hits trace the glow.
     if (u.far == 2) Bf = 0;
-    if (u.far && diffuse) E = composeFar(nearTex.read(px), directTex.read(px).rgb, E, Bf);
+    if (u.far && diffuse) E = composeShown(nearTex.read(px), directTex.read(px).rgb, E, Bf, u);
     // The contact trial: a full model's irradiance darkened by the contact rays' visibility.
     if (u.contact && !u.far && diffuse) E *= nearTex.read(px).w;
     if (inside) irradiance.write(float4(E, 1), px);
@@ -961,7 +969,7 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (u.far == 2) Bf = 0;
-    if (u.far && diffuse) E = composeFar(nearTex.read(px), directTex.read(px).rgb, E, Bf);
+    if (u.far && diffuse) E = composeShown(nearTex.read(px), directTex.read(px).rgb, E, Bf, u);
     // The contact trial: a full model's irradiance darkened by the contact rays' visibility.
     if (u.contact && !u.far && diffuse) E *= nearTex.read(px).w;
     if (inside) irradiance.write(float4(E, 1), px);
@@ -1275,7 +1283,7 @@ fragment float4 shade(VOut in [[stage_in]], constant Uniforms& u [[buffer(0)]], 
             uint st = pcg(uint(in.pos.x) + 8192 * uint(in.pos.y) + pcg(uint(u.seed)));
             near = nearField(p, h.normal, u.rays, st, albedo, emission, small, int(u.n));
             direct = directLight(p, h.normal, faces, u.faces, u.directRays, st, CoarseGrid{albedo, int(u.n)}).rgb;
-            E = composeFar(near, direct, E, float3(out[3], out[4], out[5]));
+            E = composeShown(near, direct, E, float3(out[3], out[4], out[5]), u);
         }
     }
     if (u.mode == 2) return float4(E, 1);

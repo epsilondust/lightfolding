@@ -179,6 +179,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Edge-aware smoothing of the traced visibility, and in far mode of the small lights' light, as mesh_picture does.
     /// The d key and --no-denoise turn it off.
     var denoise = true
+    /// Whether a far-field model's picture shows its direct light and its indirect light, for the l and i keys.
+    var showDirect = true, showIndirect = true
     /// The denoiser's passes, at least 2, at steps of 1, 2, 4 and so on pixels. --denoise-passes sets it. 2 look the
     /// same as 4 once the history has filled, and save 2 ms at 1080p.
     var denoisePasses = 2
@@ -692,6 +694,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let i = selected { u.sel.x = Float(i + 1) }
         // The shaders expose by u.scale. Undo the sun's share in it, so the picture's level stays on the emission.
         u.sel.y = exposure * u.scale / scale
+        u.sel.z = showDirect ? 1 : 0
+        u.sel.w = showIndirect ? 1 : 0
         let lit = weights != nil && features.count == 16
         u.lit = lit ? 1 : 0
         if let w = weights {

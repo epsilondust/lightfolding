@@ -51,6 +51,9 @@ final class RoomView: MTKView {
         case "d": renderer.denoise.toggle()
         case "t": renderer.accumulate.toggle()
         case "s": renderer.sunOn.toggle(); renderer.sceneChanged()
+        // Direct light (l) and indirect light (i) on and off. The history starts over so the change shows at once.
+        case "l": renderer.showDirect.toggle(); renderer.historyValid = false
+        case "i": renderer.showIndirect.toggle(); renderer.historyValid = false
         default: super.keyDown(with: e)
         }
     }
@@ -114,9 +117,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let title = window.title
         RunLoop.main.add(Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self, let s = self.renderer?.takeFrameStats() else { return }
-            self.window.title = s.gpuMs > 0
+            let r = self.renderer!
+            let off = [r.showDirect ? nil : "direct off", r.showIndirect ? nil : "indirect off"].compactMap { $0 }
+            self.window.title = (s.gpuMs > 0
                 ? String(format: "%@ — GPU %.1f ms (%.0f fps), display %.0f fps", title, s.gpuMs, 1000 / s.gpuMs, s.fps)
-                : title
+                : title) + off.map { ", " + $0 }.joined()
         }, forMode: .common)
     }
 
@@ -164,6 +169,8 @@ func makeRenderer(_ device: MTLDevice) throws -> Renderer {
         (r.sunAngles, r.sunPower) = (SIMD2(v[0], v[1]), v[2])
     }
     if args.contains("--no-sun") { r.sunOn = false }
+    if args.contains("--no-direct") { r.showDirect = false }
+    if args.contains("--no-indirect") { r.showIndirect = false }
     if let x = arg("--sun-size") { r.sunSize = Float(x)! }
     if let x = arg("--bounce-gain") { r.bounceGain = Float(x)! }
     if let f = arg("--fine") { try r.loadFine(path: f) }
