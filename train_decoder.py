@@ -62,6 +62,14 @@ BIG = 0.2  # share of training rooms at 64^3
 TABLES, SUN_ROOMS = 0.0, 0.0
 
 
+def room_scale(scene):
+    """A room's light scale, which normalizes its encoder input, its decoder output and its loss.
+    It is the brightest emission, plus a sun room's sun's irradiance in its brightest channel. With the emission
+    alone, a sun room's targets come out about 7 times the other rooms' and would swamp the L2 loss. With the sun,
+    they land in the same range. A room without a sun keeps the old scale, so its evaluation is unchanged."""
+    return scene["emission"].max().item() + (scene["sun"][4:].max().item() if "sun" in scene else 0)
+
+
 def encoder_input(scene):
     """The emission the encoder reads: the scene's own, plus a sun room's sunlit voxels' glow, as the app feeds the
     sun's bounce to its encoder. The glow is the teacher's own first bounce of the sun, see sun_trace."""
@@ -102,7 +110,7 @@ class Room:
     """A scene with its light grid and near field, which give irradiance targets at any surface points."""
 
     def __init__(self, scene, solid, cos):
-        self.scale = scene["emission"].max().item()
+        self.scale = room_scale(scene)
         split = split_lights(scene)
         # A sun room's encoder input carries its sunlit voxels' glow, see encoder_input.
         self.scene = scene if "sun" not in scene else dict(scene, glow=sun_trace(scene, solid, cos, split)[1])
@@ -390,7 +398,7 @@ class LightRoom:
             s = self.sun_power * math.pi * emission.max()
             L0, b = L0 + s * self.sun_L0, b + s * self.sun_b
             scene |= dict(sun=torch.cat([self.sun[:4], s * self.sun[4:]]), sky=self.sky, glow=s * self.sun_b)
-        return scene, emission.max().item(), teacher_near(scene, L0, b, self.split, self.mask)
+        return scene, room_scale(scene), teacher_near(scene, L0, b, self.split, self.mask)
 
 
 def recolor(rng, count):

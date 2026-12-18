@@ -690,7 +690,20 @@ How the teacher counts the sun, once each:
 
 `LightRoom` traces the sun as one more light, at its own color and unit power, with the full room's sky. `lit` scales it to its power times π times the recolored room's brightest emission, so recoloring keeps the sun's share. Each light's trace runs with the other lights off, so the sky comes as its own mask, and the windows' panels still let the sun through. The symmetries turn the glow with the grids and mirror the sun's direction. The target needs neither, since it carries over as before.
 
-**The app has to follow, once a model trains on this.** The teacher's B already holds the sun's bounce, so the app must stop adding `sunEmission` to its near-field hits, or it counts the glow twice. The encoder's input keeps it. The app's `sunBounce` traces the 512³ fine grid from 16 points per face, while the teacher traces the 64³ grid from each face's center. They agree up to that.
+### The loss scale with the sun
+
+Each room's light scale normalizes its encoder input and its decoder output, and it sets the floor of the relative L2 loss. It used to be the brightest emission alone. A sun room's targets then came out about 7 times the other rooms', which would weigh them about 50 times in L2. `room_scale` now adds the sun's irradiance in its brightest channel. Rooms without a sun keep the old scale, so their evaluation stays comparable to earlier runs.
+
+The mean target over the scale, from 16,384 points in each of 6 sun rooms and 6 rooms without a sun, all 64³ chairs rooms with tables:
+
+| Rooms | Before | After |
+|---|---|---|
+| No sun | 0.026 (rooms 0.011 to 0.034) | unchanged |
+| Sun | 0.195 (rooms 0.071 to 0.378) | 0.018 (rooms 0.006 to 0.038) |
+
+Adding the glow to the brightest emission instead gave 0.118, still too bright. Adding the sun's irradiance over π gave 0.047.
+
+**The app has to follow, once a model trains on this.** The teacher's B already holds the sun's bounce, so the app must stop adding `sunEmission` to its near-field hits, or it counts the glow twice. The encoder's input keeps it. The app must also pass `room_scale`'s scale to the model while the sun is on: the brightest emission plus the sun's irradiance in its brightest channel. The app's `sunBounce` traces the 512³ fine grid from 16 points per face, while the teacher traces the 64³ grid from each face's center. They agree up to that.
 
 ### Checks
 
@@ -700,12 +713,12 @@ On a 64³ chairs room with a sun at power 2.85:
 - The split teacher's total matches the cascade-only teacher's: 1.000.
 - The sun makes the room 4.5 times brighter on average. The glow lights 2,264 voxels, up to 21.3, against the room's brightest emission of 14.8.
 
-With `--chairs 0.5 --tables 0.5 --sun-rooms 0.3`, 43% of rooms have tables and 7% a sun, since only chairs rooms have windows. A sun room's target takes 57 ms instead of 3 ms at 32,768 points and 36 rays, because the sun's shadow rays run in plain PyTorch. That adds about 4 ms to an average step, against the `_far` run's 163 ms. Tables cost nothing.
+With `--chairs 0.5 --tables 0.5 --sun-rooms 0.3`, 43% of rooms have tables and 7% a sun, since only chairs rooms have windows. The run uses `--sun-rooms 0.6` instead, for about 14% sun rooms. A sun room's target takes 57 ms instead of 3 ms at 32,768 points and 36 rays, because the sun's shadow rays run in plain PyTorch. At 14% sun rooms that adds about 8 ms to an average step, against the `_far` run's 163 ms, so about 5% slower. Tables cost nothing.
 
 `out/decoder/chairs_tables_sun_contact_sheet.png` shows 16 chairs rooms with tables and suns. `out/decoder/sun_room_teacher.png` is the teacher's picture of a sun room.
 
 ### The proposed run
 
 ```
-uv run python train_decoder.py train --arch perchannel --channel-start 2 --level0 one --chairs 0.5 --tables 0.5 --sun-rooms 0.3 --symmetries 4 --points 32768 --steps 40000 --target far --tag _far_sun
+uv run python train_decoder.py train --arch perchannel --channel-start 2 --level0 one --chairs 0.5 --tables 0.5 --sun-rooms 0.6 --symmetries 4 --points 32768 --steps 40000 --target far --tag _far_sun
 ```
