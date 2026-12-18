@@ -152,6 +152,7 @@ func makeRenderer(_ device: MTLDevice) throws -> Renderer {
         (r.sunAngles, r.sunPower) = (SIMD2(v[0], v[1]), v[2])
     }
     if args.contains("--no-sun") { r.sunOn = false }
+    if let x = arg("--sun-size") { r.sunSize = Float(x)! }
     if let x = arg("--bounce-gain") { r.bounceGain = Float(x)! }
     if let f = arg("--fine") { try r.loadFine(path: f) }
     r.upload()  // again, now that the weights are in: this runs the encoder

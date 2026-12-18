@@ -571,3 +571,36 @@ At 1080p on an idle GPU:
 The sun ray costs about 2.2 ms a frame, since it runs at every pixel on every frame. Keeping it in the history would save most of that.
 
 `export.py check` gives rel L1 0.0006 with the sun off, and 0.0001 with the direct sun but no bounce. With the bounce it can't be checked this way: the check's encoder runs from the scene dump, which has no sun emission.
+
+## A soft sun (Dec 17)
+
+The user wanted the patch softer, as sun through a window looks. The sun now has an angular size. `--sun-size` sets the cone's full angle in degrees, 4 by default. `--sun-size 0` gives the sharp sun back, and its picture matches the sharp sun's exactly.
+
+### How it works
+
+Each frame, each pixel casts its sun ray toward a random point of the sun's disk, uniform over the cone. A point that sees part of the disk ends up partly lit, so the penumbra widens with the distance from what casts it. A contact shadow stays crisp, while the patch's far edge, cast by the window's top about 30 voxels away, gets a penumbra of about 2 voxels. A window bar thinner than its penumbra fades out of the patch, as under a real sun.
+
+The ray is noisy now, so it moved back into the small lights' light. It shares their history, their skipped frames and their denoising. Its variance for the denoiser is that of the share of rays that got through, with half a ray each way, as for V. A sun of no size has no noise, so its variance is 0, and the denoiser keeps the sharp edge exact. A fresh point traces 4 sun rays, or 1 for a sun of no size, where more would add nothing. A moved piece now also resets the points whose ray toward the sun crosses the space it moved through, since its sun shadow can fall anywhere along that ray. The separate sun texture is gone.
+
+`sunBounce` gives each of its 16 rays per face its own direction over the disk, so the glowing voxels' share of sun matches the soft patch.
+
+### Checks
+
+`out/demo/living_room_sun_size4_penumbra.png` shows the patch's edge with the denoiser off, after 64 frames (left), and on (right). The edge is as wide on both, so the softness is the cone's. The denoiser only takes out the grain.
+
+`export.py check` with the direct sun and no bounce: rel L1 0.0001, brightness 1.0000.
+
+### Pictures
+
+- `out/demo/living_room_sun_size0.png`: the sharp sun, `--sun-size 0`.
+- `out/demo/living_room_sun_size4.png`: the 4° sun, a still frame.
+- `out/demo/living_room_sun_size4_drag.png`: the 4° sun, halfway through a drag of the table through the patch.
+
+### Cost at 1080p, idle GPU
+
+| Frame | No sun | Sun of no size | 4° sun |
+|---|---|---|---|
+| Still | 11.9 ms | 13.2 ms | 13.5 ms |
+| Smooth drag | 18.3 ms | 20.0 ms | 21.0 ms |
+
+A still frame with the sun is now cheaper than the sharp sun's 14.1 ms before. Its ray now skips frames with the rest of the history.

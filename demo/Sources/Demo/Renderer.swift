@@ -125,16 +125,17 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// brightest sky. --sun az,el,power sets them, and --no-sun and the s key turn it off. The default throws a
     /// patch through the window in the x = 15 wall onto the floor. bounceGain scales the sun's bounce emission,
     /// for checking the encoder's response.
-    var sunAngles = SIMD2<Float>(160, 35), sunPower: Float = 3, sunOn = true, bounceGain: Float = 1
+    /// sunSize is the sun's angular size, the cone's full angle in degrees: its shadows' penumbra widens with the
+    /// distance from what casts them. --sun-size sets it, and 0 gives a sharp sun.
+    var sunAngles = SIMD2<Float>(160, 35), sunPower: Float = 3, sunOn = true, bounceGain: Float = 1, sunSize: Float = 4
     static let sunColor = SIMD3<Float>(1, 0.9, 0.75)
     /// The sun's direction, with w 1 when it shines, and its irradiance, for a room whose brightest emission is scale.
     func sunUniforms(scale: Float) -> (SIMD4<Float>, SIMD4<Float>) {
         let az = sunAngles.x * .pi / 180, el = sunAngles.y * .pi / 180
         let L = SIMD3<Float>(cos(el) * cos(az), sin(el), cos(el) * sin(az))
         let on = sunOn && weights?.target == "far" && fineSource != nil
-        return (SIMD4(L, on ? 1 : 0), SIMD4(Renderer.sunColor * sunPower * .pi * scale, 0))
+        return (SIMD4(L, on ? 1 : 0), SIMD4(Renderer.sunColor * sunPower * .pi * scale, cos(sunSize / 2 * .pi / 180)))
     }
-    var sunTex: MTLTexture?  // traceNear's sun cosine per pixel, at the size of the last frame
     var emission: MTLTexture!
     let encodeQueue: MTLCommandQueue  // its own queue, so scene changes run beside the frames instead of before them
     let stampPipeline: MTLComputePipelineState
@@ -627,7 +628,6 @@ final class Renderer: NSObject, MTKViewDelegate {
             d.usage = [.shaderRead, .shaderWrite]
             d.storageMode = .private
             irradiance = device.makeTexture(descriptor: d)!
-            sunTex = device.makeTexture(descriptor: d)!
             nearTex = device.makeTexture(descriptor: d)!
             directTex = device.makeTexture(descriptor: d)!
             let pair = [device.makeTexture(descriptor: d)!, device.makeTexture(descriptor: d)!]
@@ -709,7 +709,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             t.setBuffer(facesBuffer ?? device.makeBuffer(length: 36), offset: 0, index: 1)
             t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask ?? albedo, nearTex, directTex, fineGrid ?? albedo, fineMask ?? albedo, fineSource ?? albedo, fineCoarse ?? albedo], range: 0..<11)
             t.setTextures(Array(history[last..<last + 3] + history[next..<next + 3]), range: 11..<17)
-            t.setTextures([sunEmission ?? zeroGrid(1), sunTex], range: 17..<19)
+            t.setTexture(sunEmission ?? zeroGrid(1), index: 17)
             t.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
             if denoise {
                 t.setComputePipelineState(denoisePipeline)
@@ -743,7 +743,6 @@ final class Renderer: NSObject, MTKViewDelegate {
             c.setTextures([gbuffer[0], gbuffer[1]], range: 0..<2)
             c.setTextures(features, range: 2..<18)
             c.setTexture(irradiance, index: 18)
-            c.setTexture(sunTex, index: 23)
             c.setTextures([nearTex, directTex, albedo, emission], range: 19..<23)
             c.dispatchThreadgroups(MTLSize(width: (w + 7) / 8, height: (h + 3) / 4, depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
@@ -756,7 +755,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         shade.setFragmentTexture(gbuffer[1], index: 1)
         shade.setFragmentTexture(gbuffer[2], index: 18)
         shade.setFragmentTexture(irradiance, index: 19)
-        shade.setFragmentTextures([nearTex, directTex, sunTex], range: 20..<23)
+        shade.setFragmentTextures([nearTex, directTex], range: 20..<22)
         shade.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         shade.endEncoding()
     }
