@@ -617,6 +617,8 @@ The sun's shadow now comes from a shadow map of the meshes, not from rays throug
 
 The taps are fixed in time, so the sun has no noise from frame to frame. With the same taps at every pixel, though, a wide penumbra showed each tap's copy of the edge as a step. So each pixel turns its taps by its own fixed angle, from interleaved gradient noise. The steps become a fine grain that holds still. The sun's variance, that of a share over 64 taps, lets the denoiser smooth that grain in the penumbra while it keeps the lit and shadowed sides sharp.
 
+Only points inside the room get the sun. The ground outside the walls was lit too, which the user didn't want.
+
 The network's input is unchanged. `sunBounce` still lights the room's voxels by tracing the sun through the fine grid, now with 8 fixed directions over the disk. The encoder smooths that bounce anyway.
 
 ### Checks

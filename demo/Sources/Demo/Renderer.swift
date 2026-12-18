@@ -38,6 +38,7 @@ struct Uniforms {
     var prevEye = SIMD4<Float>(), prevForward = SIMD4<Float>(), prevRight = SIMD4<Float>(), prevUp = SIMD4<Float>()
     var moveLo = SIMD4<Float>(), moveHi = SIMD4<Float>(), light = SIMD4<Float>(0, 0, 0, -1)
     var sun = SIMD4<Float>(), sunE = SIMD4<Float>(), shadow = SIMD4<Float>()
+    var roomLo = SIMD4<Float>(), roomHi = SIMD4<Float>()
     init(_ c: Camera, n: Int, aspect: Float, scale: Float) {
         let (f, r, u) = c.basis
         eye = c.eye; self.n = Float(n); forward = f; tanHalfFov = tan(c.fovY / 2); right = r; self.aspect = aspect; up = u
@@ -714,6 +715,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.light = lightSphere
             (u.sun, u.sunE) = sunUniforms(scale: scale)
             u.shadow = sunSphere
+            // scene.bounds holds the walls too, one voxel each way. A little slack keeps the inner faces in.
+            u.roomLo = SIMD4(SIMD3<Float>(scene.bounds.lo &+ 1) - 0.05, 0)
+            u.roomHi = SIMD4(SIMD3<Float>(scene.bounds.hi &- 1) + 0.05, 0)
             if u.sun.w > 0 { encodeSunMap(mesh, cb, sun: u.sun, places: places) }
             historyBoxes = places
             u.history = historyValid ? historyFrames : 0

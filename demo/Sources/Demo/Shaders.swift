@@ -32,6 +32,8 @@ struct Uniforms {
     float4 sun, sunE;
     // The sun's shadow map's sphere: the room's center and the radius that holds it, see sunMapAt.
     float4 shadow;
+    // The room's inside, low and high corners in voxels. Only points in it get the sun, not the ground outside.
+    float4 roomLo, roomHi;
 };
 
 // The decoder MLP, as in train_decoder.Decoder.decode: 4 levels of 16 features read trilinearly at the point,
@@ -921,7 +923,7 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
         // goes into the variance as that of a share over 64 taps, so the denoiser smooths the penumbra, where the
         // share is between 0 and 1, and keeps the lit and shadowed sides sharp.
         float c = dot(nr, u.sun.xyz);
-        if (c > 0) {
+        if (c > 0 && all(P.xyz > u.roomLo.xyz) && all(P.xyz < u.roomHi.xyz)) {
             // A fixed angle per pixel, from interleaved gradient noise, which spreads neighbors' angles evenly.
             float turn = 2 * M_PI_F * fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * float(px.y)));
             float v = sunShadow(P.xyz, nr, u.sun.xyz, u.sunE.w, u.shadow, sunMap, turn);
