@@ -108,6 +108,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                             r.scene.n, r.frameMs, r.gpuMs, r.encoderMs, r.exposure, r.contact ? "on" : "off", r.denoise ? "on" : "off",
                                             r.accumulate ? "on" : "off", r.sunOn ? "on" : "off")
         }
+        // The title shows the GPU frame time over the last half second, the frame rate the GPU alone would allow,
+        // and the frames actually shown, which vsync caps at the display's rate. The timer runs in the common modes
+        // so that it keeps firing while AppKit tracks a mouse drag, which is the number that matters most.
+        let title = window.title
+        RunLoop.main.add(Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, let s = self.renderer?.takeFrameStats() else { return }
+            self.window.title = s.gpuMs > 0
+                ? String(format: "%@ — GPU %.1f ms (%.0f fps), display %.0f fps", title, s.gpuMs, 1000 / s.gpuMs, s.fps)
+                : title
+        }, forMode: .common)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }

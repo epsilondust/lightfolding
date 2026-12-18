@@ -242,6 +242,16 @@ final class Renderer: NSObject, MTKViewDelegate {
     var gpuMs: Double = 0
     var frameMs: Double = 0
     private var lastFrame: CFTimeInterval = 0
+    /// Plain sums for the window title's averages, which the title reads and resets about twice a second. Both
+    /// change only on the main thread: draw runs there, and the GPU time hops there from its completion handler.
+    private var gpuSum: Double = 0, gpuCount = 0, frames = 0, since: CFTimeInterval = CACurrentMediaTime()
+
+    /// The mean GPU frame time and the frames shown per second since the last call, then starts a new window.
+    func takeFrameStats() -> (gpuMs: Double, fps: Double) {
+        let now = CACurrentMediaTime()
+        defer { gpuSum = 0; gpuCount = 0; frames = 0; since = now }
+        return (gpuCount > 0 ? gpuSum / Double(gpuCount) : 0, Double(frames) / max(now - since, 1e-3))
+    }
 
     init(device: MTLDevice, scene: Scene, pixelFormat: MTLPixelFormat = .bgra8Unorm) throws {
         self.device = device
@@ -948,11 +958,17 @@ final class Renderer: NSObject, MTKViewDelegate {
         let now = CACurrentMediaTime()
         if lastFrame > 0 { frameMs = 0.9 * frameMs + 0.1 * (now - lastFrame) * 1e3 }
         lastFrame = now
+        frames += 1
         let cb = queue.makeCommandBuffer()!
         encode(cb, pass: pass, size: view.drawableSize)
         cb.addCompletedHandler { [weak self] cb in
             let ms = (cb.gpuEndTime - cb.gpuStartTime) * 1e3
-            DispatchQueue.main.async { self.map { $0.gpuMs = 0.9 * $0.gpuMs + 0.1 * ms } }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.gpuMs = 0.9 * self.gpuMs + 0.1 * ms
+                self.gpuSum += ms
+                self.gpuCount += 1
+            }
         }
         cb.present(drawable)
         cb.commit()
