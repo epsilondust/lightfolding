@@ -649,3 +649,23 @@ The shadow rays to the small lights and `sunBounce`'s rays go through `fineHit` 
 The near-field share that got out changes by more than 0.3 on 1897 pixels, along seams and the edges where pieces meet the floor and walls. The frame changes by rel L1 0.0020 overall. `export.py check` gives rel L1 0.0006 without the sun and 0.0001 with the direct sun. A still frame takes 12.2 ms and a drag 19.6 ms, as before.
 
 `out/demo/living_room_seams.png` is the room after the fix.
+
+## No squares at the table's legs (Dec 17)
+
+The user saw bright squares on the rug around the coffee table's legs. Each was the size of a leg's 64³ voxel.
+
+A piece's box replaces the base voxels it covers, so the floor voxel under a leg belongs to the table. `snapToFace` drops a point onto the voxels of its own piece, and a rug point, which belongs to the base, found no floor of its own under the leg. It dropped a whole voxel, onto the face below the missing floor voxel, and the model read its fields a voxel too low.
+
+The point now drops onto no face more than a voxel below its mesh. The rug sits 0.08 voxels above the floor's face, so it keeps that face. `export.py`'s `snap` does the same.
+
+### Dead ends
+
+- Moving a covered point sideways, onto a neighbor's open face: no change, since the point had already dropped below.
+- Counting a piece's voxel as no cover in `sunBounce`: only a little fainter.
+- Thinning the pieces' voxels in the encoder's input by how full their fine voxels are: fainter, but it brightened and flattened the whole room by 6.5%. With the pieces taken out of the input altogether, the squares still showed.
+
+These pointed at the sun's bounce, because the squares vanish with `--bounce-gain 0`. The bounce only made the fields differ more between the two faces.
+
+### Checks
+
+Frames change by rel L1 0.0001 overall, on 2110 pixels. `export.py check` gives rel L1 0.0006 without the sun and 0.0001 with the direct sun. `out/demo/living_room_leg_squares.png` is the room after the fix.

@@ -154,7 +154,16 @@ float3 snapToFace(float3 p, float3 nrm, texture3d<float> albedo, texture3d<float
     axis[a] = nrm[a] >= 0 ? 1 : -1;
     float3 q = p;
     for (int i = 0; i < 3 && ownSolidAt(int3(floor(q)), albedo, emission, n, piece); i++) q += axis;
-    for (int i = 0; i < 2 && !ownSolidAt(int3(floor(q - axis)), albedo, emission, n, piece); i++) q -= axis;
+    // The point drops onto its own solid voxels, but onto no face more than a voxel below the mesh, p - 0.5 nrm.
+    // A piece's voxel replaces the base voxel it sits on, so a rug point under a table leg's voxel found no floor
+    // of its own there and dropped a whole voxel too far. The model read a voxel lower, which drew the leg's
+    // voxel as a bright square on the rug.
+    float mesh = p[a] - 0.5 * nrm[a];
+    for (int i = 0; i < 2 && !ownSolidAt(int3(floor(q - axis)), albedo, emission, n, piece); i++) {
+        float face = axis[a] > 0 ? floor(q[a] - axis[a]) : floor(q[a] - axis[a]) + 1;
+        if ((mesh - face) * axis[a] > 1) break;
+        q -= axis;
+    }
     q[a] = axis[a] > 0 ? floor(q[a]) : floor(q[a]) + 1;
     return q;
 }

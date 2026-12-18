@@ -57,8 +57,13 @@ def snap(p, n, scene, piece=None):
     for _ in range(3):
         m = sol(q)
         q[m] += e[m]
+    # Onto no face more than a voxel below the mesh point, p - 0.5 n, as in snapToFace.
+    up = e.sum(-1) > 0
+    mesh = (p - 0.5 * n).gather(1, a[:, None])[:, 0]
     for _ in range(2):
-        m = ~sol(q - e)
+        below = (q - e).gather(1, a[:, None])[:, 0]
+        face = torch.where(up, below.floor(), below.floor() + 1)
+        m = ~sol(q - e) & ((mesh - face) * e.sum(-1) <= 1)
         q[m] -= e[m]
     qa = q.gather(1, a[:, None])[:, 0]
     q.scatter_(1, a[:, None], torch.where(e.sum(-1) > 0, qa.floor(), qa.floor() + 1)[:, None])
