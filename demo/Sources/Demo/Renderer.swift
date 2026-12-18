@@ -37,7 +37,7 @@ struct Uniforms {
     var sel = SIMD4<Float>(0, 1, 0, 0)  // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
     var prevEye = SIMD4<Float>(), prevForward = SIMD4<Float>(), prevRight = SIMD4<Float>(), prevUp = SIMD4<Float>()
     var moveLo = SIMD4<Float>(), moveHi = SIMD4<Float>(), light = SIMD4<Float>(0, 0, 0, -1)
-    var sun = SIMD4<Float>(), sunE = SIMD4<Float>()
+    var sun = SIMD4<Float>(), sunE = SIMD4<Float>(), shadow = SIMD4<Float>()
     init(_ c: Camera, n: Int, aspect: Float, scale: Float) {
         let (f, r, u) = c.basis
         eye = c.eye; self.n = Float(n); forward = f; tanHalfFov = tan(c.fovY / 2); right = r; self.aspect = aspect; up = u
@@ -136,6 +136,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         let on = sunOn && weights?.target == "far" && fineSource != nil
         return (SIMD4(L, on ? 1 : 0), SIMD4(Renderer.sunColor * sunPower * .pi * scale, cos(sunSize / 2 * .pi / 180)))
     }
+    /// The sun's shadow map of the meshes, which shadows the sun that traceNear adds. It is drawn again only when
+    /// a piece or the sun moves: sunMapKey is what it was last drawn with.
+    var sunMap: MTLTexture?
+    var sunMapKey: [Float] = []
+    let sunMapPipeline: MTLRenderPipelineState
+    /// The sphere that holds the room, which the shadow map covers: its center, and its radius in w.
+    var sunSphere: SIMD4<Float> {
+        let lo = SIMD3<Float>(scene.bounds.lo), hi = SIMD3<Float>(scene.bounds.hi)
+        return SIMD4((lo + hi) / 2, simd_length(hi - lo) / 2)
+    }
     var emission: MTLTexture!
     let encodeQueue: MTLCommandQueue  // its own queue, so scene changes run beside the frames instead of before them
     let stampPipeline: MTLComputePipelineState
@@ -232,6 +242,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         for (i, f) in [MTLPixelFormat.rgba32Float, .rgba16Float, .rgba16Float].enumerated() { g.colorAttachments[i].pixelFormat = f }
         g.depthAttachmentPixelFormat = .depth32Float
         meshPipeline = try device.makeRenderPipelineState(descriptor: g)
+        let sm = MTLRenderPipelineDescriptor()
+        sm.vertexFunction = lib.makeFunction(name: "sunMapVertex")
+        sm.fragmentFunction = lib.makeFunction(name: "sunMapFragment")
+        sm.depthAttachmentPixelFormat = .depth32Float
+        sunMapPipeline = try device.makeRenderPipelineState(descriptor: sm)
         let ds = MTLDepthStencilDescriptor()
         ds.depthCompareFunction = .less
         ds.isDepthWriteEnabled = true
@@ -698,6 +713,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.moveHi = lo.x <= hi.x ? SIMD4(hi, 0) : .zero
             u.light = lightSphere
             (u.sun, u.sunE) = sunUniforms(scale: scale)
+            u.shadow = sunSphere
+            if u.sun.w > 0 { encodeSunMap(mesh, cb, sun: u.sun, places: places) }
             historyBoxes = places
             u.history = historyValid ? historyFrames : 0
             (u.prevEye, u.prevForward, u.prevRight, u.prevUp) = prevCamera
@@ -710,6 +727,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask ?? albedo, nearTex, directTex, fineGrid ?? albedo, fineMask ?? albedo, fineSource ?? albedo, fineCoarse ?? albedo], range: 0..<11)
             t.setTextures(Array(history[last..<last + 3] + history[next..<next + 3]), range: 11..<17)
             t.setTexture(sunEmission ?? zeroGrid(1), index: 17)
+            t.setTexture(sunMapTexture(), index: 18)
             t.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
             if denoise {
                 t.setComputePipelineState(denoisePipeline)
@@ -758,6 +776,44 @@ final class Renderer: NSObject, MTKViewDelegate {
         shade.setFragmentTextures([nearTex, directTex], range: 20..<22)
         shade.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         shade.endEncoding()
+    }
+
+    /// The sun's shadow map, 2048 texels across the room's sphere: about 0.05 voxels a texel in the living room.
+    func sunMapTexture() -> MTLTexture {
+        if let m = sunMap { return m }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: 2048, height: 2048, mipmapped: false)
+        d.usage = [.renderTarget, .shaderRead]
+        d.storageMode = .private
+        sunMap = device.makeTexture(descriptor: d)!
+        return sunMap!
+    }
+
+    /// Draws every mesh but the emitting ones, like the sky behind the windows, into the sun's shadow map, with
+    /// the walls the camera has cut away too, since they still block the sun. It is skipped when no piece and not the sun has moved since the last.
+    func encodeSunMap(_ mesh: RoomMesh, _ cb: MTLCommandBuffer, sun: SIMD4<Float>, places: [SIMD3<Float>]) {
+        var sh = [sun, sunSphere]
+        let key = [sun.x, sun.y, sun.z] + places.flatMap { [$0.x, $0.y, $0.z] }
+        if key == sunMapKey { return }
+        sunMapKey = key
+        let p = MTLRenderPassDescriptor()
+        p.depthAttachment.texture = sunMapTexture()
+        p.depthAttachment.loadAction = .clear
+        p.depthAttachment.clearDepth = 1
+        p.depthAttachment.storeAction = .store
+        let enc = cb.makeRenderCommandEncoder(descriptor: p)!
+        enc.setRenderPipelineState(sunMapPipeline)
+        enc.setDepthStencilState(depthState)
+        enc.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
+        enc.setVertexBytes(&sh, length: 32, index: 1)
+        for d in mesh.draws where d.emit == nil {
+            var a = DrawArgs(cutout: d.cutout ? 1 : 0, piece: d.piece)
+            if d.piece > 0 { a.offset = SIMD4(place(Int(d.piece) - 1), 0) }
+            enc.setVertexBytes(&a, length: MemoryLayout<DrawArgs>.stride, index: 2)
+            enc.setFragmentBytes(&a, length: MemoryLayout<DrawArgs>.stride, index: 2)
+            enc.setFragmentTexture(d.texture ?? mesh.blank, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: d.first, vertexCount: d.count)
+        }
+        enc.endEncoding()
     }
 
     /// The MLP laid out for decodePixels' matrix multiplies: each layer transposed to [in][out] and zero padded to

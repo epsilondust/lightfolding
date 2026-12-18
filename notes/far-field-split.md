@@ -604,3 +604,32 @@ The ray is noisy now, so it moved back into the small lights' light. It shares t
 | Smooth drag | 18.3 ms | 20.0 ms | 21.0 ms |
 
 A still frame with the sun is now cheaper than the sharp sun's 14.1 ms before. Its ray now skips frames with the rest of the history.
+
+## A shadow-mapped sun (Dec 17)
+
+The user found the random sun rays bad looking: the patch's edge shimmered from frame to frame. Fixed ray directions, the same on every frame, held still but showed each ray's copy of the window's blocky fine-voxel edge as a step, even at 24 rays, and cost up to 6 ms more. The user asked for a shadow map with blurring instead.
+
+### How it works
+
+The sun's shadow now comes from a shadow map of the meshes, not from rays through the fine grid. The map is 2048 texels square, an orthographic view along the sun's direction over the sphere that holds the room, about 0.05 voxels a texel. It holds every mesh but the emitting ones, like the sky panel behind the windows, and it keeps the walls that the camera cuts away, since they still block the sun. It is drawn again only when a piece or the sun moves.
+
+`traceNear` reads it with percentage closer soft shadowing. A first search finds the blockers' average depth near the point. That depth gives the penumbra's width, from the sun's angular size, so a contact shadow stays crisp and the far edge of the patch softens. The map is then filtered over that width with 64 taps on a spiral, each a bilinear depth comparison.
+
+The taps are fixed in time, so the sun has no noise from frame to frame. With the same taps at every pixel, though, a wide penumbra showed each tap's copy of the edge as a step. So each pixel turns its taps by its own fixed angle, from interleaved gradient noise. The steps become a fine grain that holds still. The sun's variance, that of a share over 64 taps, lets the denoiser smooth that grain in the penumbra while it keeps the lit and shadowed sides sharp.
+
+The network's input is unchanged. `sunBounce` still lights the room's voxels by tracing the sun through the fine grid, now with 8 fixed directions over the disk. The encoder smooths that bounce anyway.
+
+### Checks
+
+Frames 32 and 33 differ by rel L1 0.0002. `export.py check` gives rel L1 0.0006 without the sun and 0.0000 with the direct sun and no bounce.
+
+`out/demo/living_room_sun_shadowmap.png` is the 4° sun from the shadow map.
+
+### Cost at 1080p, idle GPU
+
+| Frame | Random rays | 8 fixed rays | 24 fixed rays | Shadow map |
+|---|---|---|---|---|
+| Still | 13.5 ms | 15.2 ms | 17.8 ms | 12.2 ms |
+| Smooth drag | 21.0 ms | 23.0 ms | 27.8 ms | 19.2 ms |
+
+The shadow map is cheaper than any of the rays. A drag redraws it on every frame, which the drag's time includes.

@@ -30,6 +30,8 @@ struct Uniforms {
     // The sun, for a far-field model on the fine grid: the direction toward it, with w 1 when it shines, then its
     // irradiance on a surface facing it, in rgb, with the cosine of the sun's angular radius in w.
     float4 sun, sunE;
+    // The sun's shadow map's sphere: the room's center and the radius that holds it, see sunMapAt.
+    float4 shadow;
 };
 
 // The decoder MLP, as in train_decoder.Decoder.decode: 4 levels of 16 features read trilinearly at the point,
@@ -258,6 +260,10 @@ float3 fineEmission(int3 hit, int k, texture3d<uint> src, texture3d<float> emiss
 
 // A direction toward the sun, uniform over its disk: the cone of directions within acos(cosR) of L, from two
 // numbers in [0, 1). With cosR 1 it is L itself.
+// sunBounce's rays take fixed directions, the same for every voxel and every scene change: sunPoint gives the
+// i-th of SUN_RAYS points spread over the disk, on a golden-angle spiral. The encoder smooths the bounce anyway.
+constant int SUN_RAYS = 8;
+float2 sunPoint(int i) { return float2((float(i) + 0.5) / float(SUN_RAYS), fract(float(i) * 0.381966)); }
 float3 sunDirection(float3 L, float cosR, float2 r) {
     float c = 1 - r.x * (1 - cosR), s = sqrt(max(1 - c * c, 0.0)), phi = 2 * M_PI_F * r.y;
     float3 t = normalize(cross(L, abs(L.x) < 0.9 ? float3(1, 0, 0) : float3(0, 1, 0)));
@@ -273,6 +279,47 @@ float sunVisible(float3 p, float3 nr, float3 L, texture3d<uint> fine, texture3d<
     int3 hit = fineHit((p + 1.5 / float(k) * nr) * float(k), L, 2 * float(nf), fine, mask, coarse);
     if (hit.x < 0) return 1;
     return (src.read(uint3(hit)).r & 128) != 0 && small.read(uint3(hit / k)).r < 0.5 ? 1 : 0;
+}
+
+// The sun's shadow map looks at the room along the sun's direction L, orthographically, over the sphere S (center,
+// radius) that holds the room. sunMapAt gives a point's place in the map, x and y in [0, 1], and its depth in
+// [0, 1], from the side facing the sun.
+float3 sunMapAt(float3 p, float3 L, float4 S) {
+    float3 x = normalize(cross(abs(L.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), L)), y = cross(L, x), q = p - S.xyz;
+    return float3(0.5 + 0.5 * dot(q, x) / S.w, 0.5 - 0.5 * dot(q, y) / S.w, 0.5 - 0.5 * dot(q, L) / S.w);
+}
+
+// The i-th of n points spread evenly over the unit disk, on a golden-angle spiral turned by turn radians.
+float2 diskPoint(int i, int n, float turn) {
+    float r = sqrt((float(i) + 0.5) / float(n)), a = float(i) * 2.39996 + turn;
+    return r * float2(cos(a), sin(a));
+}
+
+// The share of the sun's disk that p, with normal nr, sees, from the shadow map of the meshes. It is percentage
+// closer soft shadowing: the blockers' average depth near p gives the penumbra's width, which grows with their
+// distance from p as a real sun's does, and the map is then filtered over that width. The taps are fixed, so the
+// sun has no noise from frame to frame, and the map holds the meshes' own smooth shapes rather than voxels.
+// Each pixel turns the taps by its own fixed angle, turn. With the same taps everywhere, a wide penumbra showed
+// each tap's copy of the edge as a step. Turned, the steps become a fine grain that holds still, and the
+// denoiser smooths it away.
+float sunShadow(float3 p, float3 nr, float3 L, float cosR, float4 S, depth2d<float> map, float turn) {
+    float W = float(map.get_width()), texel = 2 * S.w / W;
+    // From 2 texels out along the normal, so a surface doesn't shadow itself.
+    float3 m = sunMapAt(p + 2 * texel * nr, L, S);
+    float bias = texel / (2 * S.w), tanR = sqrt(max(1 - cosR * cosR, 0.0)) / cosR;
+    // Blockers lie between p and the map's near side, so the widest penumbra is the one cast from that side.
+    float search = clamp(m.z * 2 * S.w * tanR / texel, 1.5, 48.0), sum = 0, found = 0;
+    constexpr sampler pt(filter::nearest, address::clamp_to_edge);
+    for (int i = 0; i < 16; i++) {
+        float z = map.sample(pt, m.xy + diskPoint(i, 16, turn) * search / W);
+        if (z < m.z - bias) { sum += z; found += 1; }
+    }
+    if (found == 0) return 1;
+    float width = clamp((m.z - sum / found) * 2 * S.w * tanR / texel, 1.0, 48.0);
+    constexpr sampler cmp(filter::linear, compare_func::less_equal, address::clamp_to_edge);
+    float lit = 0;
+    for (int i = 0; i < 64; i++) lit += map.sample_compare(cmp, m.xy + diskPoint(i, 64, turn) * width / W, m.z - bias);
+    return lit / 64;
 }
 
 float4 fineNear(float3 o, float3 nr, int K, thread uint& st, texture3d<uint> fine, texture3d<uint> mask,
@@ -490,8 +537,8 @@ kernel void stamp(constant StampArgs& s [[buffer(0)]], constant GpuBox* boxes [[
 // cosine and the share of its rays that reach the sun. A voxel that already emits gets none.
 // The patch's own surface gets its sun directly, from traceNear: its voxel lies behind the face its points sit
 // on, so neither the near-field rays nor the model count it.
-// Each ray takes its own direction over the sun's disk, so the glowing voxels' share of sun matches the soft
-// patch that traceNear draws.
+// The rays take the same fixed directions over the sun's disk as traceNear's, so the glowing voxels' share of
+// sun matches the soft patch.
 struct BounceArgs { float4 sun, sunE; float scale, gain; int k, writeInput; };
 
 kernel void sunBounce(constant BounceArgs& b [[buffer(0)]], device float* input [[buffer(1)]],
@@ -516,12 +563,11 @@ kernel void sunBounce(constant BounceArgs& b [[buffer(0)]], device float* input 
             float c = dot(float3(dir), b.sun.xyz);
             if (c <= 0) continue;
             float lit = 0;
-            uint st = pcg(g.x + 1024 * (g.y + 1024 * g.z) + uint(f) * 977u);
             for (int i = 0; i < 16; i++) {
                 float3 p = float3(g) + 0.5 + 0.5 * float3(dir);
                 p[(ax + 1) % 3] += (float(i % 4) + 0.5) / 4 - 0.5;
                 p[(ax + 2) % 3] += (float(i / 4) + 0.5) / 4 - 0.5;
-                float3 d = sunDirection(b.sun.xyz, b.sunE.w, float2(rand01(st), rand01(st)));
+                float3 d = sunDirection(b.sun.xyz, b.sunE.w, sunPoint(i % SUN_RAYS));
                 lit += max(dot(float3(dir), d), 0.0) * sunVisible(p, float3(dir), d, fine, mask, coarse, b.k, src, small);
             }
             sum += lit / 16;
@@ -551,6 +597,23 @@ struct MeshVertex { packed_float3 pos; packed_float3 nrm; packed_float2 uv; };
 struct DrawArgs { float4 color, emit, offset; int textured, cutout, piece, pad; };
 struct GOut { float4 pos [[position]]; float3 world; float3 nrm; float2 uv; };
 struct GBuf { float4 pos [[color(0)]]; float4 nrm [[color(1)]]; float4 albedo [[color(2)]]; };
+
+// The sun's shadow map, see sunMapAt.
+struct SunOut { float4 pos [[position]]; float2 uv; };
+
+vertex SunOut sunMapVertex(uint vid [[vertex_id]], device const MeshVertex* v [[buffer(0)]], constant float4* sh [[buffer(1)]],
+                           constant DrawArgs& d [[buffer(2)]]) {
+    float3 m = sunMapAt(float3(v[vid].pos) + d.offset.xyz, sh[0].xyz, sh[1]);
+    SunOut o;
+    o.pos = float4(2 * m.x - 1, 1 - 2 * m.y, m.z, 1);
+    o.uv = float2(v[vid].uv);
+    return o;
+}
+
+fragment void sunMapFragment(SunOut in [[stage_in]], constant DrawArgs& d [[buffer(2)]], texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::repeat);
+    if (d.cutout && tex.sample(s, in.uv).a < 0.5) discard_fragment();
+}
 
 // The same pinhole as the ray march's, so picking and both renderers agree. Depth runs from 0.05 to 1000 voxels.
 vertex GOut meshVertex(uint vid [[vertex_id]], device const MeshVertex* v [[buffer(0)]], constant Uniforms& u [[buffer(1)]],
@@ -808,7 +871,8 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
                       texture2d<float> histPosIn [[texture(13)]], texture2d<float, access::write> histNearOut [[texture(14)]],
                       texture2d<float, access::write> histDirectOut [[texture(15)]],
                       texture2d<float, access::write> histPosOut [[texture(16)]],
-                      texture3d<float> sunEmission [[texture(17)]], uint2 px [[thread_position_in_grid]]) {
+                      texture3d<float> sunEmission [[texture(17)]], depth2d<float> sunMap [[texture(18)]],
+                      uint2 px [[thread_position_in_grid]]) {
     if (px.x >= nearTex.get_width() || px.y >= nearTex.get_height()) return;
     float4 P = gpos.read(px), N = gnrm.read(px);
     if (P.w != 1) { nearTex.write(0, px); directTex.write(0, px); histPosOut.write(0, px); return; }
@@ -853,25 +917,18 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
     else direct = u.fine > 0 ? directLight(P.xyz, nr, faces, u.faces, S, st, FineGrid{fine, fineMask, fineCoarse, u.fine, 1.5 / float(u.fine)})
                              : directLight(q, nr, faces, u.faces, S, st, CoarseGrid{albedo, int(u.n)});
     if (u.far && u.sun.w > 0 && u.fine > 0) {
-        // The sun joins the small lights' light: one ray a frame, 4 on a fresh point, toward a random point of the
-        // sun's disk, so a point that sees part of the disk ends up partly lit. The penumbra then widens with the
-        // distance from what casts it, as a real sun's does. The history averages the rays, and the denoiser
-        // filters them with the small lights' light.
-        // Its variance, for the denoiser, is that of the share of rays that got through, with half a ray each way
-        // as for V. A sun of no size has no noise, so its variance is 0 and the denoiser keeps its edge exact.
-        int R = fresh && u.sunE.w < 1 ? 4 : 1;  // a sun of no size has one direction: more rays add nothing
-        float lit = 0, through = 0;
-        for (int i = 0; i < R; i++) {
-            float3 d = sunDirection(u.sun.xyz, u.sunE.w, float2(rand01(st), rand01(st)));
-            float c = dot(nr, d);
-            if (c <= 0) continue;
-            float v = sunVisible(P.xyz, nr, d, fine, fineMask, fineCoarse, u.fine, fineSource, small);
-            lit += c * v; through += v;
+        // The sun joins the small lights' light, shadowed by the meshes through the sun's shadow map. Its grain
+        // goes into the variance as that of a share over 64 taps, so the denoiser smooths the penumbra, where the
+        // share is between 0 and 1, and keeps the lit and shadowed sides sharp.
+        float c = dot(nr, u.sun.xyz);
+        if (c > 0) {
+            // A fixed angle per pixel, from interleaved gradient noise, which spreads neighbors' angles evenly.
+            float turn = 2 * M_PI_F * fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * float(px.y)));
+            float v = sunShadow(P.xyz, nr, u.sun.xyz, u.sunE.w, u.shadow, sunMap, turn);
+            float l = (u.sunE.x + u.sunE.y + u.sunE.z) / 3 * c;
+            direct.rgb += c * v * u.sunE.rgb;
+            direct.w += l * l * v * (1 - v) / 64;
         }
-        float l = (u.sunE.x + u.sunE.y + u.sunE.z) / 3 * max(dot(nr, u.sun.xyz), 0.0);
-        float b = (through + 0.5) / (float(R) + 1);
-        direct.rgb += lit / float(R) * u.sunE.rgb;
-        direct.w += u.sunE.w < 1 ? l * l * b * (1 - b) / float(R) : 0;
     }
     // A fresh point's 4 times the rays count as 4 frames, in the history and in the denoiser's variance.
     float count = fresh ? 4 : 1;
