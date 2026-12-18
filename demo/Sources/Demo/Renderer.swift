@@ -10,13 +10,18 @@ struct Camera {
     var pitch: Float = 0.5
     var distance: Float
     var fovY: Float = 50 * .pi / 180
+    /// A fixed eye that looks along +z with +x to the right and +y up, as reference.camera_hits' view does, for
+    /// --camera. That view is the orbit's mirror image (its right is f × y), which only works because the mesh
+    /// pass culls no faces.
+    var pinhole: SIMD3<Float>?
 
     var eye: SIMD3<Float> {
-        target + distance * SIMD3(cos(pitch) * sin(yaw), sin(pitch), -cos(pitch) * cos(yaw))
+        pinhole ?? target + distance * SIMD3(cos(pitch) * sin(yaw), sin(pitch), -cos(pitch) * cos(yaw))
     }
 
     /// forward, right and up, for building each pixel's ray.
     var basis: (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>) {
+        if pinhole != nil { return ([0, 0, 1], [1, 0, 0], [0, 1, 0]) }
         let f = simd_normalize(target - eye)
         let r = simd_normalize(simd_cross(f, [0, 1, 0]))
         return (f, r, simd_cross(r, f))

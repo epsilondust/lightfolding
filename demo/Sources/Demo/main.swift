@@ -140,6 +140,7 @@ func savePNG(_ rgba: [UInt8], width: Int, height: Int, to path: String) {
 
 // Usage: Demo [--n 32|64 | --room prefix] [--weights prefix] [--features prefix] then optionally, to render offscreen and exit:
 // --snapshot out.png, --dump-scene scene.bin, --dump-hits hits.bin, --dump-E E.bin, --dump-glow glow.bin.
+// --size W,H and --camera ex,ey,ez,fov set those pictures' size and view.
 let args = CommandLine.arguments
 func arg(_ name: String) -> String? { args.firstIndex(of: name).map { args[$0 + 1] } }
 // --room loads a room from demo/living_room.py, at its own size, in place of the starter room.
@@ -151,6 +152,12 @@ func makeRenderer(_ device: MTLDevice) throws -> Renderer {
     if let w = arg("--weights") { r.weights = try Weights(device: device, prefix: w) }
     if let f = arg("--features") { try r.loadFeatures(prefix: f) }
     if let x = arg("--exposure") { r.exposure = Float(x)! }
+    // --camera ex,ey,ez,fov: a fixed eye in voxels, looking along +z, with fov degrees across the frame's height.
+    // It is reference.camera_hits' view, pixel centers and all, so a square picture lines up with the teacher's.
+    if let c = arg("--camera")?.split(separator: ",").map({ Float($0)! }) {
+        r.camera.pinhole = SIMD3(c[0], c[1], c[2])
+        r.camera.fovY = c[3] * .pi / 180
+    }
     // Rays per pixel for a far-field model: near-field rays (a square, as the teacher's) and shadow rays.
     if let x = arg("--rays") { r.rays = Int(x)! }
     // An indirect model's direct light covers every light, panels and windows too. 2 shadow rays per pixel came out
@@ -273,14 +280,17 @@ if offscreen {
     }
     // The glow of the directly lit voxels (sunBounce's output), for an indirect model's check: RGBA, x fastest.
     if let p = arg("--dump-glow"), let g = r.sunEmission { write(r.readGrid(g), p) }
-    if let p = arg("--dump-hits") { write(r.dump(mode: 1, width: 960, height: 720), p) }
-    if let p = arg("--dump-E") { write(r.dump(mode: 2, width: 960, height: 720), p) }
-    if let p = arg("--dump-normals") { write(r.dump(mode: 3, width: 960, height: 720), p) }  // meshes only
+    // The offscreen pictures' size, 960 by 720 unless --size W,H says otherwise.
+    let size = arg("--size").map { $0.split(separator: ",").map { Int($0)! } } ?? [960, 720]
+    let (W, H) = (size[0], size[1])
+    if let p = arg("--dump-hits") { write(r.dump(mode: 1, width: W, height: H), p) }
+    if let p = arg("--dump-E") { write(r.dump(mode: 2, width: W, height: H), p) }
+    if let p = arg("--dump-normals") { write(r.dump(mode: 3, width: W, height: H), p) }  // meshes only
     // A far-field model's traced parts: the near-field hits' emission and the share of rays out, then the small lights.
-    if let p = arg("--dump-near") { write(r.dump(mode: 4, width: 960, height: 720), p) }
-    if let p = arg("--dump-direct") { write(r.dump(mode: 5, width: 960, height: 720), p) }
+    if let p = arg("--dump-near") { write(r.dump(mode: 4, width: W, height: H), p) }
+    if let p = arg("--dump-direct") { write(r.dump(mode: 5, width: W, height: H), p) }
     if let p = arg("--snapshot") {
-        savePNG(r.snapshot(width: 960, height: 720), width: 960, height: 720, to: p)
+        savePNG(r.snapshot(width: W, height: H), width: W, height: H, to: p)
         print("saved \(p)")
     }
 } else {
