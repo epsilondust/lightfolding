@@ -11,14 +11,20 @@ Real-time global illumination usually forces a trade. Baked lighting looks great
 lightfolding takes a third path. An exact renderer is slow but correct, so it becomes the teacher. A compact network learns from it across thousands of generated rooms. The network then runs in real time, on rooms and light layouts it has never seen.
 
 - **Small.** About 136k parameters in total. The per-pixel part is under 9k.
-- **Fast.** In the living room, a 1080p frame takes about 12 ms on an M2 Max, sunlight included. A frame where you are dragging furniture takes about 20 ms. A scene change takes about 5 ms at 32³ and about 25 ms at 64³.
-- **General.** It is trained on procedural rooms. It still lights a Cornell box it never saw during training.
+- **Fast.** In the living room, a 1080p frame takes about 13 ms on an M2 Max, sunlight included. A frame where you are dragging furniture takes about 22 ms. A scene change takes about 5 ms at 32³ and about 25 ms at 64³.
+- **General.** It is trained on procedural rooms. It still lights a Cornell box and a furnished living room it never saw during training.
 
 ## See it move
 
 The demo is a native Swift and Metal app. You click a piece of furniture and drag it, and the lighting follows in real time. The piece slides smoothly, without snapping to the voxel grid. Sunlight comes in through the window as a soft patch on the floor.
 
 ![The demo app before and after the coffee table is dragged out of the sun: its shadow leaves the sunlit patch on the floor](docs/demo_move.png)
+
+These two shots come from the live app with the indirect-light model. The app traces the direct light from the lamp and the sun, and the network fills in the light that bounces around the room.
+
+![The living room from above in the demo app: sun through the window falls across the floor and the rug, with the plant's soft shadow on the floor](docs/demo_indirect_top.png)
+
+![A low view of the coffee table in the demo app: the sun patch crosses the rug, with the table's shadow and its legs' shadows on it. The overlay shows a 12.7 ms frame](docs/demo_indirect_table.png)
 
 ## How it works
 
@@ -33,13 +39,15 @@ The split is what makes the demo fast. Moving the camera only reruns the decoder
 
 ### What the network learns, and what the app traces
 
-A coarse grid is good at smooth light and bad at sharp detail. The newest model, the far-field model, learns only the smooth part. The app traces the sharp part itself.
+A coarse grid is good at smooth light and bad at sharp detail. Direct light is sharp: it carries the hard edges of shadows and the bright patch where the sun lands. The light that bounces around the room is smooth. The newest model, the indirect-light model, splits the work along that line.
 
-- **The app traces** direct light from small lights and from the sun, and the contact shadows close to each surface. It does this on a fine 512³ grid that follows the meshes, so the shadows keep their shape.
-- **The network learns** the light that arrives from farther away. For each pixel it gives two smooth fields, one for the far light and one for the light bounced back in from nearby. The app blends them using how much of the near field it found open.
-- **Sunlight bounces too.** The sunlit voxels are handed to the encoder as glowing surfaces, so the light from the sun patch spreads through the room with no extra training.
+- **The app traces all direct light.** That covers the lamps, the ceiling panels, the windows and the sun. It traces on a fine 512³ grid that follows the meshes, which keeps the shadows' shape. Each pixel picks one light, then a point on it, and sends 2 shadow rays.
+- **The lit surfaces become the network's input.** Every voxel the direct light reaches glows with the light it reflects. The encoder reads those glowing voxels, the way it once read the lights themselves.
+- **The network learns only the indirect light.** For each pixel it gives one smooth field, the bounced light arriving from farther away. Close to each surface, the app traces the glow itself and blends the two by how much of the near field it found open.
 
 The traced parts are noisy at a few rays per pixel. The app keeps a short history over frames and runs a small edge-aware denoiser. When a piece moves, it resets only the pixels the move can affect.
+
+The earlier far-field model left the direct light of big lights to the network. A ceiling panel is too large for the app to treat as a small light. Its light reached the floor only through the network. The network could not carry it there, and a Cornell box's floor came out at a fifth of its true brightness. Tracing every light directly fixed that.
 
 ### The teacher
 
@@ -62,25 +70,24 @@ Two tricks make the training data cheap.
 
 ## Results
 
-Training is still early. After a 40,000-step training run of about two hours, the model lights rooms it has never seen, and it follows their colors. The far-field model comes close to the cascade's brightness, but it still misses some of the soft shadows.
+Training is still early. After a 40,000-step training run of about two hours, the model lights rooms it has never seen, and it follows their colors. The indirect-light model cut the error by three to six times on almost every test set.
 
-![Left: the exact cascade on the living room. Right: the far-field model on the same room, close in brightness, with the soft shadow under the table washed out](docs/cascade_vs_model.png)
-
-| Test set | Far-field model | Per-channel model | Earlier joint model |
+| Test set | Indirect-light model | Far-field model | Per-channel model |
 | --- | --- | --- | --- |
-| New rooms from the training family | 0.17 | 0.19 | 0.25 |
-| A combination of features held out from training | 0.15 | 0.19 | 0.21 |
-| A 64³ starter room | 0.21 | 0.30 | 0.26 |
-| A Cornell box | 0.63 | 0.37 | 0.44 |
-| The living room above, shaded on its meshes | 0.77 | 0.78 | 0.81 |
+| New rooms from the training family | 0.05 | 0.17 | 0.19 |
+| A combination of features held out from training | 0.04 | 0.15 | 0.19 |
+| Sunlit rooms from the training family | 0.08 | 0.23 | 0.81 |
+| A 64³ starter room | 0.21 | 0.21 | 0.30 |
+| A Cornell box | 0.11 | 0.63 | 0.37 |
+| The living room, on its voxel faces | 0.13 | 0.61 | 0.95 |
 
-The numbers are relative L1 error against the exact cascade, where lower is better. For the far-field model, the error is on its full light: the traced parts plus the network's fields.
+The numbers are relative L1 error on the full light, where lower is better. The full light is the traced parts plus the network's output. Each model is scored against the exact renderer set up the way that model was trained. The indirect-light model's renderer traces all lights directly, and the other two trace only small ones. The two set-ups differ by up to a fifth in brightness. Scored against the other set-up, which it never trained on, the indirect-light model still wins on every test set except the starter room.
 
-The far-field model is the most accurate so far on rooms like the training rooms. The Cornell box got worse, and it is the open problem for this model.
+Two things improved most. The Cornell box's floor has its light back. The broad soft shadow under the living room's coffee table now matches the renderer's depth, where the far-field model washed it out.
 
-The earlier joint model came out gray. Its encoder mixed the red, green and blue channels together from its first layer, and it never learned to keep them apart. The per-channel model fixes that with the physics directly. Light travels through each color channel independently, so the same network runs once per channel with shared weights. The model now follows the input colors by design, and it beats the joint model on most test sets.
+The starter room is the open problem. The indirect-light model is no better there than the far-field model, and it comes out about 15% too bright.
 
-The comparison above shows what is still open. The living room is far from the procedural training rooms. The far-field model's light there is about three quarters of the cascade's, up from less than half for the per-channel model. It washes out the broad soft shadow under the table, which the per-channel model had picked up. That shadow most likely spreads past the 4 voxels the traced near field reaches. That leaves it to the network, which does not learn it yet.
+The earlier joint model came out gray. Its encoder mixed the red, green and blue channels together from its first layer, and it never learned to keep them apart. The per-channel models fix that with the physics directly. Light travels through each color channel independently, so the same network runs once per channel with shared weights. The models now follow the input colors by design.
 
 ## Try it
 
@@ -104,7 +111,7 @@ demo/.build/release/Demo --weights demo/weights --n 64
 
 `--n` sets the grid size, 32 or 64. In the app, drag to orbit, scroll to zoom, and shift-drag or right-drag to pan. Click a light or a blocker, then drag it to move it.
 
-These weights light the simple box rooms. The living room in the pictures above needs the far-field model and the room's files, which you make yourself (see below).
+These weights light the simple box rooms. The living room in the pictures above needs the indirect-light model and the room's files, which you make yourself (see below).
 
 ### Train your own
 
@@ -114,21 +121,21 @@ Set up the Python environment.
 uv sync
 ```
 
-Train the far-field model. This runs for 40,000 steps, about two hours on an M2 Max, then evaluates on held-out rooms. The checkpoint goes to `out/decoder/model_far.pt`.
+Train the indirect-light model. This runs for 40,000 steps, about two hours on an M2 Max, then evaluates on held-out rooms. The checkpoint goes to `out/decoder/model_indirect.pt`.
 
 ```bash
-uv run python train_decoder.py train --arch perchannel --channel-start 2 --level0 one --chairs 0.5 --symmetries 4 --points 32768 --steps 40000 --target far --tag _far
+uv run python train_decoder.py train --arch perchannel --channel-start 2 --level0 one --chairs 0.5 --tables 0.5 --sun-rooms 0.6 --direct all --target indirect --symmetries 4 --points 32768 --steps 40000 --tag _indirect
 ```
 
-Leave out `--target far` and change the tag to `_perchannel2` to train the per-channel model instead.
+To train the far-field model instead, leave out `--tables`, `--sun-rooms` and `--direct all`, and use `--target far --tag _far`.
 
 Export the new weights for the demo.
 
 ```bash
-uv run python demo/export.py weights out/decoder/model_far.pt out/demo/weights_far
+uv run python demo/export.py weights out/decoder/model_indirect.pt out/demo/weights_indirect
 ```
 
-The far-field model is meant for the living room, which the app draws from its meshes. Build the room in Blender first. Its furniture comes from [Poly Haven](https://polyhaven.com) (CC0), as 1k glTF files in `out/room_assets/<name>/<name>_1k.gltf`, and `explainer/scenes/living_room_build.py` lists the models it uses.
+The indirect-light model is meant for the living room, which the app draws from its meshes. Build the room in Blender first. Its furniture comes from [Poly Haven](https://polyhaven.com) (CC0), as 1k glTF files in `out/room_assets/<name>/<name>_1k.gltf`, and `explainer/scenes/living_room_build.py` lists the models it uses.
 
 ```bash
 blender -b --python explainer/scenes/living_room_build.py -- out/living_room --voxels
@@ -145,10 +152,10 @@ blender -b out/living_room/living_room_voxels.blend --python demo/living_room.py
 Run the demo in the living room. The app reads the model type from the weights file.
 
 ```bash
-demo/.build/release/Demo --room out/demo/living_room --weights out/demo/weights_far --fine out/demo/living_room_fine.bin
+demo/.build/release/Demo --room out/demo/living_room --weights out/demo/weights_indirect --fine out/demo/living_room_fine.bin
 ```
 
-`--sun az,el,power` sets the sun, `--sun-size` sets how soft its shadows are, and `--no-sun` turns it off. The `s` key also turns the sun on and off.
+`--sun az,el,power` sets the sun, `--sun-size` sets how soft its shadows are, and `--no-sun` turns it off. The `s` key also turns the sun on and off. The `l` key turns the direct light on and off, and the `i` key does the same for the indirect light. With one of them off, you see the other part alone. The window title shows the frame time.
 
 Run `uv run python train_decoder.py --help` to see every training mode. The Blender scripts (`gbuffer.py`, `occupancy.py` and the ones in `explainer/scenes/`) run inside Blender, not in the Python environment.
 
