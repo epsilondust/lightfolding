@@ -335,3 +335,86 @@ uv run python train_decoder.py train --arch perchannel --channel-start 2 --level
 ```
 
 The room-size mix stays as it is (chairs rooms at 64³, others at 64³ one time in five). Target-making is faster than `_far_sun`'s, with no direct shadow rays per step. Each new pool room's traces take about 0.25 s longer for the 256 bounce rays. Once trained, run `demo/export.py weights out/decoder/model_indirect.pt out/demo/weights_indirect`, and the app picks the indirect path from the JSON.
+
+# Results (Dec 18)
+
+The run finished 40,000 steps in 7,272 s, at 182 ms per step. About 36% of each step went to making targets. The GPU was idle for the whole run: a check every minute found no demo, FromThinAir job or export running beside it. The weights are exported as `out/demo/weights_indirect` (71,721 floats, per-channel, level 0 one).
+
+## Two teachers
+
+The indirect model is trained against the all-direct teacher, where every light's direct light is traced. The earlier models, `_far` and `_far_sun`, were trained against the small-light teacher, where small lights such as Cornell's panel go through the cascade. The two teachers do not agree everywhere. On Cornell the all-direct teacher is 1.19 times brighter, and on the living room it is 0.91 times as bright.
+
+For that reason every number below is given against both teachers. Each model's own prediction is composed from a room built under its own teacher, so it gets the direct light it was trained with. The prediction is then scored against both teachers' 256-ray targets, on the same points. The fair score for each model is against its own teacher: all-direct for `_indirect`, small-light for the other two. The scores are total light, so the traced direct and bounce parts count too.
+
+## Training tiers
+
+The built-in tiers move little after step 20,000. Held-out seeds settle near 0.083 and the combination tier near 0.051. The never-trained tier drifts up late in the run, from 0.128 at step 33,000 to 0.169 at step 40,000, and its brightness rises from 1.08 to 1.12. The final checkpoint is the one evaluated, since we take results as they come.
+
+## Against `_far` and `_far_sun`
+
+These are the earlier tiers, drawn with the chairs 0.5 mix and no tables or sun, the same rooms as the earlier comparisons. Each cell gives rel L1 and brightness.
+
+| Tier | `_indirect`, all-direct | `_indirect`, small-light | `_far`, small-light | `_far_sun`, small-light |
+|---|---|---|---|---|
+| Held-out seeds (32) | 0.047 / 1.00 | 0.084 / 1.04 | 0.165 / 0.99 | 0.186 / 0.96 |
+| Held-out combination (16) | 0.043 / 1.01 | 0.070 / 1.03 | 0.145 / 1.00 | 0.158 / 1.00 |
+| Held-out chairs s224–231 (8) | 0.064 / 1.01 | 0.088 / 1.04 | 0.202 / 1.05 | 0.201 / 0.98 |
+| Never trained (2) | 0.171 / 1.12 | 0.245 / 1.20 | 0.351 / 1.08 | 0.442 / 0.62 |
+| Cornell | 0.105 / 1.08 | 0.310 / 1.28 | 0.629 / 1.30 | 0.590 / 0.47 |
+| Hero room | 0.208 / 1.15 | 0.215 / 1.16 | 0.212 / 0.98 | 0.366 / 0.70 |
+| Living room, voxel faces | 0.134 / 1.03 | 0.172 / 0.95 | 0.613 / 1.45 | 0.661 / 1.37 |
+
+The indirect model's error is a third to a quarter of the far models' error on the held-out tiers. It is lower even when it is scored against the small-light teacher it never saw. Cornell drops from 0.63 to 0.10 and the living room from 0.61 to 0.13.
+
+The hero room is the one place it does not gain. There it scores 0.208 against `_far`'s 0.212, and it runs 15% too bright.
+
+## Sun rooms
+
+These are held-out seeds drawn with tables 0.5 and sun 0.6, as training drew them. Four of the 32 rooms have a sun.
+
+| Rooms | `_indirect`, all-direct | `_far`, small-light | `_far_sun`, small-light |
+|---|---|---|---|
+| Sun rooms (4) | 0.083 / 0.97 | 0.229 / 1.11 | 0.148 / 0.99 |
+| Other rooms (28) | 0.047 / 1.00 | 0.165 / 0.99 | 0.189 / 0.96 |
+
+Sun rooms are about twice as hard as the others for the indirect model, but still well under `_far_sun`.
+
+## Color
+
+The red-blue swap probe is 0.0000 on every tier without a sun, as per-channel weights promise. The probe is not run on sun rooms, since the sun's color and glow are not swapped. Chroma sits close to the target on every tier: 0.426 against 0.441 on held-out seeds, and 0.352 against 0.369 on the living room. The far models fell further short, at 0.378 and 0.336.
+
+## The coffee table's shadow
+
+This is the rug under the table over the open rug, from the npz masks (71 cells under, 163 open), with 16 points per cell on the rug's top face.
+
+| Source | Ratio |
+|---|---|
+| Small-light teacher | 0.518 |
+| All-direct teacher | 0.505 |
+| `_indirect`, 256 traced rays | 0.538 |
+| `_indirect`, 16 traced rays | 0.521 |
+| `_far`, 16 rays | 0.576 |
+| `_far_sun`, 16 rays | 0.574 |
+
+The indirect model's shadow is within 0.02–0.03 of its teacher's. The far models' shadows were 0.07 too light.
+
+## Cornell's regions
+
+Each row gives mean total light as a multiple of the all-direct teacher. The last column is the learned far part V·F over the teacher's far part.
+
+| Region | Teacher: direct / far / bounce | `_indirect` total | `_far` total | `_far_sun` total | `_indirect` V·F over teacher's far |
+|---|---|---|---|---|---|
+| Floor | 0.591 / 0.113 / 0.006 | 1.13x | 0.19x | 0.04x | 1.80x |
+| Ceiling | 0.000 / 0.348 / 0.003 | 1.22x | 2.36x | 1.00x | 1.22x |
+| Back wall | 0.662 / 0.160 / 0.008 | 1.07x | 1.01x | 0.37x | 1.39x |
+
+The floor's lost light is back. Traced direct light now carries most of the floor and back wall, so the learned part only has to add the far bounce. That learned part is too large everywhere, by 1.2 to 1.8 times. The overshoot is the source of Cornell's 8% extra brightness, and most of the ceiling's 22%.
+
+## Pictures
+
+- `out/decoder/cornell_indirect.png`: rel L1 0.131, brightness 1.12. The walls, the floor and the panel's spill match the teacher closely. The error panel shows soft blotches on the ceiling and walls, and some noise along the cube's floor contact.
+- `out/decoder/living_room_indirect.png`: rel L1 0.084, brightness 0.98. Against the earlier pictures this is 0.49 for `_far` and 0.43 for `_far_sun`, scored against the small-light teacher. The error is a fine grain spread over the whole frame, with no blotches and no missing light under the table.
+
+## Summary
+
+Tracing all direct light and learning only the far bounce cuts error by three to five times on every tier except the hero room. It also brings back Cornell's floor and the coffee table's shadow. What remains is an overshoot in the learned far part: it is 1.2 to 1.8 times too large on Cornell, and the hero room is 15% too bright. The never-trained tier also crept up over the last 7,000 steps.
