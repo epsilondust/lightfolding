@@ -722,3 +722,118 @@ With `--chairs 0.5 --tables 0.5 --sun-rooms 0.3`, 43% of rooms have tables and 7
 ```
 uv run python train_decoder.py train --arch perchannel --channel-start 2 --level0 one --chairs 0.5 --tables 0.5 --sun-rooms 0.6 --symmetries 4 --points 32768 --steps 40000 --target far --tag _far_sun
 ```
+
+## The sun-room run: results (Dec 18)
+
+The run used the proposed command above, at commit b4d093e. The checkpoint is `out/decoder/model_far_sun.pt`, and the log is `out/decoder/log_far_sun.txt`.
+
+### Summary
+
+- **Sun rooms are learned.** On the 4 held-out sun rooms, `_far_sun` scores 0.148 with brightness 0.99. `_far` scores 0.229 there, and perchannel2 fails at 0.806 with brightness 0.44.
+- **The earlier tiers got a little worse.** Held-out seeds went from 0.165 to 0.186, and the held-out combination from 0.145 to 0.158. The held-out chairs held steady, at 0.201 against 0.202.
+- **The never-trained rooms got much darker.** Cornell's brightness fell from 1.30 to 0.47, and the hero room's from 0.98 to 0.70. The hero room's error went from 0.212 to 0.366. Cornell's error went down a little, from 0.629 to 0.590, but only because it is now too dark instead of too bright.
+- **The coffee table's shadow is unchanged from `_far`.** Under the table, the rug gets 57% of the open rug's light, where the teacher gives 52%. Perchannel2 makes it 32%, which is far too deep.
+- **Color stays exact.** The red-blue swap probe gives 0.0000 on every tier without a sun.
+
+### Training
+
+- 40,000 steps in 7,357 s, at 184 ms per step. About 37% of the time went to making targets. That is 13% slower than `_far`'s 163 ms, against the expected 5%.
+- **The GPU was idle for the whole run.** The monitor saw no FromThinAir job, no demo, and no `demo/export.py` check. The step time stayed between 161 and 247 ms. The slowest readings were the first ones.
+- The run's own checks drew their held-out rooms with tables and sun, as training did. So those checks, and the run's final evaluation in the log, are not comparable with `_far`'s. The table below is.
+
+| Step | Held-out seeds, with tables and sun | Held-out combination | Never trained |
+|---|---|---|---|
+| 10,000 | 0.234 / 0.98 | 0.367 / 1.12 | 0.504 / 0.68 |
+| 20,000 | 0.192 / 0.97 | 0.243 / 0.93 | 0.446 / 0.77 |
+| 30,000 | 0.202 / 1.06 | 0.238 / 1.05 | 0.425 / 0.68 |
+| 40,000 | 0.167 / 1.00 | 0.215 / 0.99 | 0.441 / 0.62 |
+
+The never-trained tier stayed dark through the whole run, between 0.54 and 0.77 brightness after step 10,000. `_far`'s stayed near 1.0. So the darkness is not a late drift. It came with the new rooms from the start.
+
+### Three models on the same rooms
+
+These are the same tiers as in the first far-field run's table, with no tables and no sun, against 256-ray targets from the direct-light teacher. Far models are scored by their composed light. The raw output is in `out/decoder/eval_far_sun_vs_others.txt`.
+
+| Rooms | Model | Rel L1 | Brightness | Chroma (target) | Swap: against true swap | Swap: scale |
+|---|---|---|---|---|---|---|
+| Held-out seeds (32) | far_sun | 0.186 | 0.964 | 0.407 (0.443) | 0.0000 | 0.198 |
+| | far | **0.165** | 0.993 | 0.378 | 0.0000 | 0.189 |
+| | perchannel2 | 0.194 | 1.024 | 0.380 | 0.0000 | 0.192 |
+| Held-out combination (16) | far_sun | 0.158 | 1.002 | 0.279 (0.310) | 0.0000 | 0.152 |
+| | far | **0.145** | 0.996 | 0.273 | 0.0000 | 0.148 |
+| | perchannel2 | 0.193 | 1.022 | 0.278 | 0.0000 | 0.147 |
+| Held-out chairs (8) | far_sun | **0.201** | 0.981 | 0.337 (0.394) | 0.0000 | 0.151 |
+| | far | 0.202 | 1.053 | 0.304 | 0.0000 | 0.148 |
+| | perchannel2 | 0.270 | 1.054 | 0.308 | 0.0000 | 0.150 |
+| Never trained (2) | far_sun | 0.442 | 0.621 | 0.324 (0.381) | 0.0000 | 0.285 |
+| | far | 0.351 | 1.085 | 0.273 | 0.0000 | 0.227 |
+| | perchannel2 | **0.328** | 0.986 | 0.259 | 0.0000 | 0.189 |
+| Cornell | far_sun | 0.590 | 0.474 | 0.358 (0.463) | 0.0000 | 0.311 |
+| | far | 0.629 | 1.296 | 0.306 | 0.0000 | 0.216 |
+| | perchannel2 | **0.374** | 0.958 | 0.307 | 0.0000 | 0.247 |
+| Hero room | far_sun | 0.366 | 0.697 | 0.288 (0.300) | 0.0000 | 0.277 |
+| | far | **0.212** | 0.983 | 0.239 | 0.0000 | 0.236 |
+| | perchannel2 | 0.304 | 0.995 | 0.212 | 0.0000 | 0.164 |
+| Living room | far_sun | 0.661 | 1.366 | 0.326 (0.362) | 0.0000 | 0.243 |
+| | far | **0.613** | 1.445 | 0.336 | 0.0000 | 0.262 |
+| | perchannel2 | 0.953 | 1.619 | 0.374 | 0.0000 | 0.228 |
+
+`_far_sun`'s chroma is the closest to the target on every tier. The living room's picture score improved more than its voxel-face score: 0.427 with brightness 0.92, against `_far`'s 0.493 and 1.31.
+
+### Held-out rooms with tables and sun
+
+These are seeds 224–255, drawn with tables 0.5 and sun 0.6 as in training, without the held-out combination's rooms. Only 4 of the 32 have a sun, so the sun row rests on few rooms. The swap probe is left out here. It swaps the scene's emission, albedo and sigma, but not a sun's color or its glow input, so it does not test a sun room correctly. That is also why the run's own evaluation shows a swap of 0.0150 on its held-out tier.
+
+| Rooms | far_sun | far | perchannel2 |
+|---|---|---|---|
+| Sun rooms (4) | **0.148** / 0.99 | 0.229 / 1.11 | 0.806 / 0.44 |
+| Others, some with tables (28) | 0.189 / 0.96 | **0.165** / 0.99 | 0.200 / 1.03 |
+
+### The coffee table's shadow
+
+This measures how dark the rug is under the living room's coffee table, against the open rug. The output is in `out/decoder/shadow_depth_coffee_table.txt`, from `shadow_depth.py` in the trainer's scratchpad.
+
+Marketing's check script was not available to me. Its mask, x 27–38 and z 33–38, does not line up with the table in `living_room_64.npz`. In that grid, the rug lies at y = 2, and the table covers the rug at about x 26–38, z 30–36. So the masks come from the npz itself:
+
+- **Under the table:** rug cells inside x 26–38, z 30–36 with something solid in the 13 voxels above them. That is 71 cells.
+- **Open rug:** rug cells with nothing solid in the 13 voxels above them. That is 163 cells.
+
+Each cell gets 16 random points on the rug's top face. The number is the mean irradiance under the table over the mean on the open rug.
+
+| Source | Under the table | Open rug | Ratio |
+|---|---|---|---|
+| teacher, 256 rays | 0.123 | 0.238 | **0.518** |
+| far_sun, traced with 256 rays | 0.114 | 0.198 | 0.574 |
+| far_sun, traced with 16 rays | 0.114 | 0.198 | 0.574 |
+| far, traced with 256 rays | 0.143 | 0.248 | 0.577 |
+| perchannel2 | 0.089 | 0.277 | 0.322 |
+
+- Both far models make the shadow about 10% too shallow. The traced V carries it, so the sun rooms didn't change it.
+- `_far_sun` is darker than the teacher in both places: the open rug by 17%, and the area under the table by 8%. `_far` is close in both.
+- Perchannel2 gets the shadow badly wrong. It makes the open rug 16% too bright and the area under the table 28% too dark.
+- 16 traced rays give the same ratio as 256. Averaged over a few hundred points, the ray noise cancels out. Per pixel it doesn't, which is why the app needs its denoiser.
+
+### Pictures
+
+| Picture | Decoder picture rel L1 | Decoder brightness |
+|---|---|---|
+| `out/decoder/living_room_far_sun.png` | 0.427 | 0.916 |
+| `out/decoder/cornell_far_sun.png` | 0.560 | 0.538 |
+| `out/decoder/room64_far_sun.png` | 0.489 | 0.882 |
+| `out/decoder/s224_far_sun.png` | 0.168 | 1.164 |
+| `out/decoder/s225_far_sun.png` | 0.139 | 1.103 |
+| `out/decoder/s1000003_far_sun.png` | 0.254 | 1.102 |
+
+The s224 and s225 pictures come from the run's own evaluation, whose rooms were drawn with tables and sun. So they may differ from the earlier runs' pictures of the same seeds.
+
+- **The living room is the best one yet.** The rug and the floor are now close to the cascade, and the overall level is right. The right edge, near the armchair and the plant, is too dark.
+- **Cornell is dark all over.** The floor, the ceiling and the back wall are all too dark, and the walls' color is right. The error is largest around the ceiling light.
+- **The hero room is darker in its shadowed parts.** The floor between the pillars and the far wall come out too dark.
+
+### What this suggests
+
+The sun rooms did what they were for. The model now handles sunlit rooms, and the living room's picture improved.
+
+The cost is the never-trained rooms, which lost 30–50% of their brightness. Both are lit by one ceiling panel, with no sun. One possible cause is the new loss scale. Sun rooms are scaled by their sun, so their indoor lighting counts for less in the loss. That could teach the model to expect less bounce light per unit of emission. That is a guess and has not been tested.
+
+The coffee table's shadow is the same in both far models, about 10% shallower than the teacher's.
