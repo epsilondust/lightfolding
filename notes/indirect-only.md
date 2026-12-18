@@ -191,3 +191,59 @@ Then evaluate the total (direct traced, plus the model's indirect light) on ever
 - **The teacher has one bounce.** The network learns one bounce of indirect light, as it does today. Rooms lit mostly by bounce light will stay a little dark against a real renderer. That is no worse than now.
 - **Living room glow.** The app's mesh window lets in more sun than the teacher's 64³ window does. Training never sees the living room, so this is an evaluation gap, not a training one.
 - **Light records.** The light records assume rectangular emitting faces. A light that isn't a box, such as a mesh lamp shade, would need its own sampling. No room so far has one.
+
+# Building it (Dec 18)
+
+## Step 1: the teacher
+
+`train_decoder.py --direct all --target indirect` is in. `reference.DIRECT_ALL` makes `split_lights` take every emissive group, whatever its size. The cascade then carries only the bounce. A window's panel is a direct light, and it is still sky for the sun: `sky_of` keeps the default split. The indirect model outputs F alone: 3 outputs for the joint network, 1 per channel for the per-channel model. `compose` adds the traced bounce part, and the loss compares V F with the teacher's far part. The encoder reads the bounce field `b` as its emission input (`encoder_input`). A training target skips the direct light's shadow rays (`irradiance(direct=False)`). On a 64³ sun room the target takes 22 to 41 ms, against 75 to 95 ms for the far target.
+
+### Energy
+
+The all-direct split against the cascade-only teacher, both from 256 rays at 32,768 points:
+
+| Room | All direct / cascade only | Direct share | Far share | Bounce share |
+|---|---|---|---|---|
+| Cornell | 1.191 | 0.70 | 0.29 | 0.01 |
+| Living room | 0.909 | 0.78 | 0.18 | 0.05 |
+| Sun room (chairs s1) | 1.015 | 0.70 | 0.26 | 0.04 |
+| wide s0 (32³) | 1.016 | 0.64 | 0.32 | 0.04 |
+
+The procgen rooms agree to 1.5%. Cornell and the living room don't, so the direct light was checked against brute force (4,096 full-length rays). This is a method change, so the speed rule allows it.
+
+| Light | Direct sampling / brute | Cascade / brute |
+|---|---|---|
+| Cornell's ceiling panel (512 points) | 1.020 | 0.853 |
+| Living room's window (2,048 points) | 0.931 | 0.996 |
+| Living room's bulb (2,048 points) | 0.971 | 1.214 |
+
+- **Cornell:** direct sampling is right, and the cascade was 15% short on the panel's direct light. That is part of why the earlier models found Cornell hard.
+- **Living room window:** direct sampling is 7% under brute force, but it agrees with a deterministic quadrature over the panel's faces (8 × 8 points per face, with the same shadow rays) at every point except one on the sill's edge. Brute force and the cascade both march in fixed 0.5-voxel steps from midpoints (`cascades.march`). Half the panel sits behind a window frame one voxel thick, and a fixed-step march leaks through its corners. The DDA shadow rays don't. So the march is a few percent too bright here, and the all-direct teacher is the more exact one.
+
+### Bounce rays
+
+`b`'s direct light comes from shadow rays at each exposed face's center. With every light direct, a large panel spreads them over hundreds of faces. Against 256 rays:
+
+| Room | 16 rays | 64 rays |
+|---|---|---|
+| Cornell | 0.016 | 0.006 |
+| Living room | 0.125 | 0.054 |
+
+So `BOUNCE_RAYS_ALL` is 256. It adds about 0.25 s to a 4-light 64³ training room's traces, which is about 15 ms per step at one new room every 16 steps. The small-light teacher keeps 16, so the far models' evaluation is unchanged.
+
+## Step 2: the loss scale
+
+The learned part's mean, V F, over each candidate scale, from 16,384 points per room at 64 rays:
+
+| Rooms | Brightest glow | 99th percentile glow | Mean glow | Old (emission) |
+|---|---|---|---|---|
+| wide (8) | 0.122 (0.027–0.267) | 0.358 | 1.88 (1.70–2.01) | 0.028 |
+| chairs (8) | 0.057 | 0.177 | 1.68 (1.31–2.01) | 0.0089 |
+| Sun rooms (8) | 0.056 (0.010–0.236) | 0.185 | 1.77 (1.51–2.13) | 0.0082 |
+| Held-out combination (8) | 0.114 | 0.284 | 1.56 (1.22–1.84) | 0.021 |
+| Cornell | 0.100 | 0.251 | 1.14 | 0.010 |
+| Hero room | 0.224 | 0.334 | 1.53 | 0.111 |
+| Living room | 0.017 | 0.180 | 1.15 | 0.0041 |
+| **Spread (std of log10)** | 0.405 | 0.276 | **0.065** | 0.460 |
+
+The mean glow wins by far: the mean over glowing voxels of each one's brightest channel of `b`. Every room's normalized target lands between 1.1 and 2.1, sun rooms included. `room_scale` uses it with every light direct. The per-channel model's output starts at 1.5 of the scale for an indirect model, instead of 0.05.

@@ -432,7 +432,8 @@ def sky_of(scene, split):
     that are no small light. A room traced one light at a time carries its full room's sky."""
     if "sky" in scene:
         return scene["sky"]
-    small = split[0]
+    # With every light direct, a window's panel is a direct light and still sky, so sky keeps the default split.
+    small = small_lights(scene)[0] if DIRECT_ALL else split[0]
     lit = scene["emission"].sum(-1) > 0
     return lit if small is None else lit & ~small
 
@@ -656,11 +657,20 @@ NEAR_FUSED = True
 # The training teacher samples small lights directly, as small_lights picks them. False restores the
 # cascade-only teacher that earlier checkpoints were trained on, so they can still be scored on their own terms.
 DIRECT = True
+# With DIRECT_ALL, every light is sampled directly, whatever its size: bulbs, panels, windows and pillars. The
+# cascade then carries only the bounce, so its light is all indirect. See notes/indirect-only.md.
+DIRECT_ALL = False
+# Shadow rays per exposed face for the direct light that reaches the bounce: 16 for the small lights, and 256 with
+# every light direct. A large panel spreads its rays over many faces. At 64 the living room's bounce was still 5%
+# off the 256-ray one, and 256 adds only about 0.25 s to a training room's traces.
+BOUNCE_RAYS, BOUNCE_RAYS_ALL = 16, 256
 
 
 def split_lights(scene):
     """small_lights for the teacher, or (None, None) when DIRECT is off."""
-    return small_lights(scene) if DIRECT else (None, None)
+    if not DIRECT:
+        return None, None
+    return small_lights(scene, scene["emission"].shape[0] if DIRECT_ALL else None)
 
 
 def radiant(faces, emission):
@@ -684,7 +694,7 @@ def teacher_grid(scene, solid, cos, split):
     # A sun room's sun reaches the bounce as the small lights do: its sunlit voxels glow with albedo / pi times
     # its irradiance there, averaged over their exposed faces, which is the app's sunBounce.
     def direct(o, nrm):
-        E = direct_light(code, f, o, nrm, n)[0] if f is not None else torch.zeros(len(o), 3, device=DEV)
+        E = direct_light(code, f, o, nrm, n, BOUNCE_RAYS_ALL if DIRECT_ALL else BOUNCE_RAYS)[0] if f is not None else torch.zeros(len(o), 3, device=DEV)
         return E + (sun_light(code, sky, sun, o, nrm, n)[0] if sun is not None else 0)
     return light_grid(dict(scene, emission=rest), solid, cos, direct=direct)[:2]
 
@@ -728,7 +738,7 @@ class NearField:
         s = F.grid_sample(self.bounce, g, align_corners=False, padding_mode="border").reshape(4, -1).T
         return s[:, :3] / s[:, 3:].clamp(min=1e-6)
 
-    def irradiance(self, o, nrm, K, eps, seed=0, parts=False):
+    def irradiance(self, o, nrm, K, eps, seed=0, parts=False, direct=True):
         """Irradiance (points, 3) at surface points o with normals nrm, in coarse voxel units.
 
         eps is the start offset along the normal, which keeps a ray from starting inside its own surface.
@@ -738,14 +748,15 @@ class NearField:
         emit, from what the near-field rays hit, by its own emission; bounce, from what they hit, by its bounce;
         far, from beyond INTERVAL0, by the rays that got out; direct, from the small lights; and V, (points,),
         the share of rays that got out. E is emit + bounce + far + direct.
+        direct=False skips the direct light's shadow rays, for a target that leaves it out; its part is then zero.
         """
         near = self.irradiance_fused if NEAR_FUSED and DEV == "mps" else self.irradiance_torch
         E, var, pt = near(o, nrm, K, eps, seed)
         Ed = torch.zeros_like(E)
-        if self.direct is not None:
+        if self.direct is not None and direct:
             Ed, vd = direct_light(self.code, self.direct, o + eps * nrm, nrm, self.n, max(4, K // 4), seed + 7919)
             var = var + vd
-        if self.sun is not None:
+        if self.sun is not None and direct:
             Es, vs = sun_light(self.code, self.sun[1], self.sun[0], o + eps * nrm, nrm, self.n, max(4, K // 4), seed + 104729)
             Ed, var = Ed + Es, var + vs
         if not parts:

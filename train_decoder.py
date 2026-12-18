@@ -66,13 +66,23 @@ def room_scale(scene):
     """A room's light scale, which normalizes its encoder input, its decoder output and its loss.
     It is the brightest emission, plus a sun room's sun's irradiance in its brightest channel. With the emission
     alone, a sun room's targets come out about 7 times the other rooms' and would swamp the L2 loss. With the sun,
-    they land in the same range. A room without a sun keeps the old scale, so its evaluation is unchanged."""
+    they land in the same range. A room without a sun keeps the old scale, so its evaluation is unchanged.
+    With every light direct (an indirect model), it is the mean glow instead: the mean over glowing voxels of each
+    one's brightest channel of the bounce. Every light reaches an indirect model as glow, so one rule fits them all,
+    and it varied least across room sets of the candidates tried (notes/indirect-only.md)."""
+    if reference.DIRECT_ALL and "bounce" in scene:
+        g = scene["bounce"].amax(-1)
+        return g[g > 0].mean().item()
     return scene["emission"].max().item() + (scene["sun"][4:].max().item() if "sun" in scene else 0)
 
 
-def encoder_input(scene):
+def encoder_input(scene, target="far"):
     """The emission the encoder reads: the scene's own, plus a sun room's sunlit voxels' glow, as the app feeds the
-    sun's bounce to its encoder. The glow is the teacher's own first bounce of the sun, see sun_trace."""
+    sun's bounce to its encoder. The glow is the teacher's own first bounce of the sun, see sun_trace.
+    An indirect model reads only the bounce: every voxel's glow from the direct light of all lights and the sun,
+    which is all the indirect light comes from. The lights' own emission reaches it only through that glow."""
+    if target == "indirect":
+        return scene["bounce"]
     return scene["emission"] + scene["glow"] if "glow" in scene else scene["emission"]
 
 
@@ -110,11 +120,12 @@ class Room:
     """A scene with its light grid and near field, which give irradiance targets at any surface points."""
 
     def __init__(self, scene, solid, cos):
-        self.scale = room_scale(scene)
         split = split_lights(scene)
         # A sun room's encoder input carries its sunlit voxels' glow, see encoder_input.
         self.scene = scene if "sun" not in scene else dict(scene, glow=sun_trace(scene, solid, cos, split)[1])
         self.L0, self.b = teacher_grid(scene, solid, cos, split)
+        self.scene = dict(self.scene, bounce=self.b)  # an indirect model's input
+        self.scale = room_scale(self.scene)
         self.near = teacher_near(scene, self.L0, self.b, split)
         self.faces = surface(scene)
 
@@ -149,11 +160,12 @@ def run_mlp(mlp, x, rows=32768):
 class Decoder(nn.Module):
     """The encoder writes feature volumes once per scene. decode reads them per point."""
 
-    def __init__(self, C=32, H=64, level0="full", out=3, offset=False):
+    def __init__(self, C=32, H=64, level0="full", out=3, offset=False, target=None):
         super().__init__()
-        # out is 3 for irradiance, or 6 for the far-field target's two fields; see compose.
+        # out is 3 for irradiance, or 6 for the far-field target's two fields; see compose. An indirect model has 3
+        # outputs too, its far field F, and says so with target.
         # offset keeps the 3 offset-in-voxel inputs of older checkpoints; see voxel_offset.
-        self.target, self.offset = "full" if out == 3 else "far", offset
+        self.target, self.offset = target or ("full" if out == 3 else "far"), offset
         # Rung 3's layout: a stem, two residual blocks shared by every level, and a strided downsample.
         # The input adds albedo, since the light after the bounce depends on it.
         # level0 picks a cheaper level 0, where the full-resolution blocks cost most of the training step:
@@ -167,7 +179,7 @@ class Decoder(nn.Module):
         self.mlp = nn.Sequential(nn.Linear(LEVELS * FEAT + 3 + 3 * offset, H), nn.ReLU(), nn.Linear(H, H), nn.ReLU(), nn.Linear(H, out))
 
     def encode(self, scene, scale):
-        x = torch.cat([encoder_input(scene) / scale, scene["sigma"] / SOLID, scene["albedo"]], -1).permute(3, 0, 1, 2)[None]
+        x = torch.cat([encoder_input(scene, self.target) / scale, scene["sigma"] / SOLID, scene["albedo"]], -1).permute(3, 0, 1, 2)[None]
         h, feats = F.relu(self.stem(x)), []
         # Level 0 runs the blocks too by default, unlike rung 3. Its features must see a few voxels around a point
         # for contact shadows. A 64^3 scene still stops at level 3. Its level 3 sees the whole room already, as a 32^3 room's does.
@@ -218,10 +230,10 @@ class PerChannel(nn.Module):
 
     INIT_OUT = 0.05  # median over 12 recolored training rooms of mean irradiance over scale: 0.044
 
-    def __init__(self, C=16, D=16, FC=8, H=40, level0="full", first=1, out=1, offset=False):
+    def __init__(self, C=16, D=16, FC=8, H=40, level0="full", first=1, out=1, offset=False, target=None):
         super().__init__()
-        # out is 1 per channel for irradiance, or 2 for the far-field target's two fields. offset as in Decoder.
-        self.target, self.offset, self.out = "full" if out == 1 else "far", offset, out
+        # out is 1 per channel for irradiance, or 2 for the far-field target's two fields. offset and target as in Decoder.
+        self.target, self.offset, self.out = target or ("full" if out == 1 else "far"), offset, out
         self.level0, self.nb0, self.fc, self.first = level0, {"full": 2, "one": 1, "none": 0}[level0], FC, first
         self.dstem = nn.Conv3d(1, D, 3, padding=1)
         self.dconvs = nn.ModuleList(nn.Conv3d(D, D, 3, padding=1) for _ in range(4))
@@ -233,7 +245,8 @@ class PerChannel(nn.Module):
         self.guide = nn.Conv3d(D, C, 1)
         self.head = nn.Conv3d(C + D, FC, 1)
         self.mlp = nn.Sequential(nn.Linear(LEVELS * FC + 3 + 3 * offset, H), nn.ReLU(), nn.Linear(H, H), nn.ReLU(), nn.Linear(H, out))
-        nn.init.constant_(self.mlp[-1].bias, math.log(math.expm1(self.INIT_OUT)))
+        # An indirect model's F is about 1.1 to 2 times its mean-glow scale, so it starts at 1.5 instead.
+        nn.init.constant_(self.mlp[-1].bias, math.log(math.expm1(1.5 if self.target == "indirect" else self.INIT_OUT)))
 
     def trunk(self, h, convs, i):
         nb = self.nb0 if i == 0 else 2
@@ -248,7 +261,7 @@ class PerChannel(nn.Module):
         d = self.trunk(F.relu(self.dstem(sig.permute(3, 0, 1, 2)[:, None])), self.dconvs, 0)
         feats = [self.dheads[0](d).expand(3, -1, -1, -1, -1)]
         # Each channel's emission and albedo at the first channel level's spacing, as a batch of three.
-        x = F.avg_pool3d(torch.stack([encoder_input(scene) / scale, scene["albedo"]]).permute(4, 0, 1, 2, 3), 2 ** self.first)
+        x = F.avg_pool3d(torch.stack([encoder_input(scene, self.target) / scale, scene["albedo"]]).permute(4, 0, 1, 2, 3), 2 ** self.first)
         for i in range(1, LEVELS):
             d = self.trunk(F.relu(self.ddown(d)), self.dconvs, i)
             if i < self.first:
@@ -303,6 +316,10 @@ def compose(p, q):
     not from the model's smooth features. The hits' own emission and the small lights are traced too.
     The teacher's far part is V F and its bounce part (1 - V) B, so the model learns far / V and bounce / (1 - V)."""
     V = q["V"][:, None]
+    if p.shape[1] == 3:
+        # An indirect model gives F alone. B is traced: the near rays' hits carry the teacher's bounce field, which
+        # the app has as its glow texture, so (1 - V) B is the traced bounce part. emit is zero with every light direct.
+        return q["emit"] + q["direct"] + q["bounce"] + V * p
     return q["emit"] + q["direct"] + V * p[:, :3] + (1 - V) * p[:, 3:]
 
 
@@ -316,6 +333,8 @@ def predict(model, feats, near, o, n, scale, K=K_EVAL, seed=2):
 def far_loss(name, p, q, scale):
     """The far-field target's loss: each of the model's fields, weighted by its share of rays, against its part."""
     V = q["V"][:, None]
+    if p.shape[1] == 3:  # an indirect model's F alone
+        return loss_fn(name, V * p, q["far"], scale)
     return loss_fn(name, V * p[:, :3], q["far"], scale) + loss_fn(name, (1 - V) * p[:, 3:], q["bounce"], scale)
 
 
@@ -398,6 +417,7 @@ class LightRoom:
             s = self.sun_power * math.pi * emission.max()
             L0, b = L0 + s * self.sun_L0, b + s * self.sun_b
             scene |= dict(sun=torch.cat([self.sun[:4], s * self.sun[4:]]), sky=self.sky, glow=s * self.sun_b)
+        scene["bounce"] = b
         return scene, room_scale(scene), teacher_near(scene, L0, b, self.split, self.mask)
 
 
@@ -423,7 +443,7 @@ def transform(k, scene, o, n):
     A sun room's glow turns with the grids, and its sun's direction with the normals. The target needs neither, but
     the encoder reads the glow, and the sun keeps pointing through the same window."""
     size = scene["sigma"].shape[0]
-    g = {key: scene[key] for key in ("emission", "sigma", "albedo", "glow") if key in scene}
+    g = {key: scene[key] for key in ("emission", "sigma", "albedo", "glow", "bounce") if key in scene}
     sun = scene["sun"].clone() if "sun" in scene else None
     o, n = o.clone(), n.clone()
     for bit, axis in ((1, 0), (2, 2)):
@@ -454,7 +474,7 @@ class Pool:
         print(f"pool of {size} rooms traced in {time.time() - t0:.1f} s, "
               f"{sum(len(r.strength) for r in self.rooms) / size:.1f} lights per room", flush=True)
 
-    def sample(self, step, P, rays, g, rng, parts=False):
+    def sample(self, step, P, rays, g, rng, parts=False, direct=True):
         if step and step % self.refresh == 0:
             self.rooms[self.next] = LightRoom(next(self.scenes), self.solid, self.cos)
             self.next = (self.next + 1) % len(self.rooms)
@@ -462,7 +482,8 @@ class Pool:
         scene, scale, near = room.lit(recolor(rng, len(room.strength)))
         o, n = sample_faces(room.faces, P, g)
         # The far-field target takes E's parts, which no symmetry changes, so they carry over as the irradiance does.
-        y = near.irradiance(o, n, rays, 1e-3, step, parts=True)[2] if parts else near.irradiance(o, n, rays, 1e-3, step)[0]
+        # An indirect target leaves the direct light out, so its shadow rays are skipped.
+        y = near.irradiance(o, n, rays, 1e-3, step, parts=True, direct=direct)[2] if parts else near.irradiance(o, n, rays, 1e-3, step)[0]
         scene, o, n = transform(int(rng.integers(self.symmetries)), scene, o, n)
         return scene, scale, o, n, y
 
@@ -488,8 +509,8 @@ def train_loop(model, pool, minutes, P, rays=K_TRAIN, loss_name="l2", tiers=None
         # Wait for the queued training steps first, so their GPU time isn't counted as target time.
         sync()
         td = time.time()
-        far = model.target == "far"
-        scene, scale, o, n, y = pool.sample(step, P, rays, g, rng, far)
+        far = model.target != "full"
+        scene, scale, o, n, y = pool.sample(step, P, rays, g, rng, far, direct=model.target != "indirect")
         sync()
         t_data += time.time() - td
         step += 1
@@ -573,13 +594,13 @@ def color_line(model, rows):
     y, p = (torch.cat([r[k] for r in rows]) for k in (3, 4))
     swapped = []
     for room, o, n, _, _ in rows:
-        scene = dict(room.scene, **{k: room.scene[k][..., rb].contiguous() for k in ("emission", "albedo", "sigma")})
+        scene = dict(room.scene, **{k: room.scene[k][..., rb].contiguous() for k in ("emission", "albedo", "sigma", "bounce")})
         s = model.decode(model.encode(scene, room.scale), o, n, room.scale)
-        if model.target == "far":
+        if model.target != "full":
             # Compose as predict does, with the same rays. The traced parts are linear in each channel's
             # emission, so the swapped scene's parts are the original parts with red and blue swapped.
             q = room.near.irradiance(o, n, K_EVAL, 1e-3, 2, parts=True)[2]
-            s = compose(s, dict(q, emit=q["emit"][:, rb], direct=q["direct"][:, rb]))
+            s = compose(s, dict(q, emit=q["emit"][:, rb], direct=q["direct"][:, rb], bounce=q["bounce"][:, rb]))
         swapped.append(s)
     s = torch.cat(swapped)
     return (f"chroma {chroma(p):.3f} against the target's {chroma(y):.3f}; red-blue swap: against the swapped output "
@@ -816,14 +837,16 @@ def overfit(steps, loss_name, arch="joint", level0="full", channel_start=1):
 
 
 def build(arch, level0, channel_start=1, target="full", offset=False):
-    out = (3 if target == "full" else 6) if arch == "joint" else (1 if target == "full" else 2)
+    out = (6 if target == "far" else 3) if arch == "joint" else (2 if target == "far" else 1)
     if arch == "joint":
-        return Decoder(level0=level0, out=out, offset=offset)
-    return PerChannel(level0=level0, first=channel_start, out=out, offset=offset)
+        return Decoder(level0=level0, out=out, offset=offset, target=target)
+    return PerChannel(level0=level0, first=channel_start, out=out, offset=offset, target=target)
 
 
 def load(tag):
     ck = torch.load(f"out/decoder/model{tag}.pt")
+    # An indirect model's scale and input need every light direct, as it was trained.
+    reference.DIRECT_ALL = ck.get("direct") == "all"
     # Checkpoints from before the offset inputs were dropped have no offset key, and still have them.
     model = build(ck.get("arch", "joint"), ck.get("level0", "full"), ck.get("channel_start", 1),
                   ck.get("target", "full"), ck.get("offset", True)).to(DEV)
@@ -903,9 +926,13 @@ def main():
     ap.add_argument("--teacher", choices=("direct", "cascade"),
                     help="the target's light: small lights sampled directly (the default), or the cascade alone, as "
                          "checkpoints before it were trained. eval takes it from the checkpoint")
-    ap.add_argument("--target", choices=("full", "far"), default="full",
+    ap.add_argument("--direct", choices=("small", "all"), default="small",
+                    help="the teacher's direct light: the small lights only (the default), or every light, as the "
+                         "indirect target needs; eval takes it from the checkpoint")
+    ap.add_argument("--target", choices=("full", "far", "indirect"), default="full",
                     help="full: the model learns all the irradiance. far: it learns only the smooth parts, the light "
-                         "from beyond the near field and the near hits' bounce, and the app traces the rest; see compose")
+                         "from beyond the near field and the near hits' bounce, and the app traces the rest; see compose. "
+                         "indirect: with --direct all, it learns only the far field's indirect light F; see notes/indirect-only.md")
     ap.add_argument("--tag", default="")
     ap.add_argument("--rays", type=int, default=K_TRAIN, help="near-field rays per training target, a square")
     ap.add_argument("--loss", choices=("l1", "l2"), default="l2",
@@ -917,6 +944,10 @@ def main():
         args.teacher = torch.load(f"out/decoder/model{args.tag}.pt").get("teacher", "cascade")
     args.teacher = args.teacher or "direct"
     reference.DIRECT = args.teacher == "direct"
+    if args.cmd == "eval":
+        args.direct = torch.load(f"out/decoder/model{args.tag}.pt").get("direct", "small")
+    reference.DIRECT_ALL = args.direct == "all"
+    assert args.target != "indirect" or args.direct == "all", "--target indirect needs --direct all"
     if args.cmd == "compare":
         compare(args.tags)
         return
@@ -946,7 +977,7 @@ def main():
         torch.save({"state": model.state_dict(), "steps": steps, "secs": secs, "rays": args.rays, "loss": args.loss,
                     "points": args.points, "level0": args.level0, "pool": args.pool, "refresh": args.refresh,
                     "symmetries": args.symmetries, "chairs": args.chairs, "tables": args.tables,
-                    "sun_rooms": args.sun_rooms, "arch": args.arch,
+                    "sun_rooms": args.sun_rooms, "direct": args.direct, "arch": args.arch,
                     "channel_start": args.channel_start, "target": args.target, "offset": False,
                     "teacher": args.teacher},
                    f"out/decoder/model{args.tag}.pt")
