@@ -10,7 +10,8 @@ struct Uniforms {
     float3 up; float scale;    // scale: the room's largest emission, which the model's output is relative to
     int mode; int lit; int mlp[6];  // mode 0 shades, 1 writes hit points, 2 writes irradiance; lit: features loaded
     int perChannel;                 // 1 for train_decoder.PerChannel, 0 for the joint Decoder
-    int far;                        // 1 for a model trained with --target far: it gives two fields, see composeFar
+    int far;                        // 1 for a model trained with --target far: it gives two fields, see composeFar;
+                                    // 2 for --target indirect, which gives F alone
     int inputs;                     // the MLP's inputs: 70 or 38 with the offset inputs, 67 or 35 without
     int rays;                       // near-field rays per pixel, for a far-field model
     int directRays;                 // shadow rays per pixel to the small lights, for a far-field model
@@ -20,7 +21,7 @@ struct Uniforms {
     int fine;                       // fine voxels per voxel in the rays' fine grid, or 0 to use the room's own
     int history;                    // frames the traced parts average over, or 0 to drop the history, see traceNear
     int sunHits;                    // 1 to add the sun's bounce to near-field hits, 0 for a model that learned it
-    int pad;
+    int lights;                     // the lights in the lights buffer, for an indirect model's directLights
     float4 sel;                     // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
     // The last frame's camera, for finding where a point was on screen: eye, then forward with tanHalfFov in w,
     // right with aspect in w, and up.
@@ -100,9 +101,9 @@ void decode(float3 p, float3 nrm, constant Uniforms& u, constant float* w, array
             }
             float3 fr = voxelOffset(nrm);
             x[32] = nrm.x; x[33] = nrm.y; x[34] = nrm.z; x[35] = fr.x; x[36] = fr.y; x[37] = fr.z;
-            mlpRow(x, 40, 1 + u.far, u, w, o2);
+            mlpRow(x, 40, u.far == 1 ? 2 : 1, u, w, o2);
             out[c] = o2[0];
-            out[3 + c] = o2[1];
+            out[3 + c] = u.far == 1 ? o2[1] : 0;
         }
         return;
     }
@@ -111,7 +112,8 @@ void decode(float3 p, float3 nrm, constant Uniforms& u, constant float* w, array
     x[64] = nrm.x; x[65] = nrm.y; x[66] = nrm.z;
     float3 fr = voxelOffset(nrm);
     x[67] = fr.x; x[68] = fr.y; x[69] = fr.z;
-    mlpRow(x, 64, 3 + 3 * u.far, u, w, out);
+    mlpRow(x, 64, u.far == 1 ? 6 : 3, u, w, out);
+    if (u.far != 1) out[3] = out[4] = out[5] = 0;
 }
 
 // ---- The traced parts of a far-field model's lighting, as train_decoder.compose sums them ----
@@ -198,7 +200,7 @@ float4 nearField(float3 o, float3 nr, int K, thread uint& st, texture3d<float> a
             if (albedo.read(uint3(i)).a > 0.5) { hit = i; break; }
         }
         if (hit.x < 0) escaped += 1;
-        else if (small.read(uint3(hit)).r < 0.5) emit += emission.read(uint3(hit)).rgb;
+        else if (small.read(uint3(hit)).r < 0.1) emit += emission.read(uint3(hit)).rgb;
     }
     return float4(emit * M_PI_F / float(K), escaped / float(K));
 }
@@ -261,17 +263,20 @@ int3 fineHit(float3 a, float3 d, float len, texture3d<uint> fine, texture3d<uint
 // living room emits; read it through the piece's shift if one ever does.
 // sunEmission is the sun's light that the hit's room voxel reflects, from sunBounce. It adds to any voxel's own
 // when sunGain is 1. A model trained on sun rooms already has it in its bounce field B, so it gets sunGain 0.
+// For an indirect model it is the glow from every light, which the hits trace in place of B.
+// small is 255 for a small light and 64 for a bigger one that an indirect model's lights sample directly. Either
+// way the hit leaves its emission to the direct light.
 float3 fineEmission(int3 hit, int k, texture3d<uint> src, texture3d<float> emission, texture3d<float> small,
                     texture3d<float> sunEmission, float sunGain) {
     int n = int(emission.get_width());
     int3 c = clamp(hit / k, 0, n - 1);
     float3 bounce = sunGain * sunEmission.read(uint3(c)).rgb;
-    if (small.read(uint3(c)).r > 0.5 || (src.read(uint3(hit)).r & 128) == 0) return bounce;
+    if (small.read(uint3(c)).r > 0.1 || (src.read(uint3(hit)).r & 128) == 0) return bounce;
     float3 own = emission.read(uint3(c)).rgb, best = own;
     if (any(own > 0)) return own + bounce;
     for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
         int3 v = c + int3(x, y, z);
-        if (any(v < 0) || any(v >= n) || small.read(uint3(v)).r > 0.5) continue;
+        if (any(v < 0) || any(v >= n) || small.read(uint3(v)).r > 0.1) continue;
         float3 e = emission.read(uint3(v)).rgb;
         if (e.x + e.y + e.z > best.x + best.y + best.z) best = e;
     }
@@ -298,6 +303,7 @@ float sunVisible(float3 p, float3 nr, float3 L, texture3d<uint> fine, texture3d<
     int nf = 2 * int(fine.get_width());
     int3 hit = fineHit((p + 1.5 / float(k) * nr) * float(k), L, 2 * float(nf), fine, mask, coarse);
     if (hit.x < 0) return 1;
+    // A big light's voxels (64 in small) are sky still, as reference.sky_of keeps them.
     return (src.read(uint3(hit)).r & 128) != 0 && small.read(uint3(hit / k)).r < 0.5 ? 1 : 0;
 }
 
@@ -393,6 +399,19 @@ struct FineGrid {
     bool blocked(float3 x, float3 d, float len) const { return fineHit(x * float(k), d, len * float(k), fine, mask, coarse).x >= 0; }
 };
 
+// FineGrid for shadow rays to an indirect model's lights. A ray that hits an emitting fine voxel has reached a light:
+// a window's glass and a bulb's own fine voxels sit in front of the room voxel's face the ray aims at, and would
+// otherwise block the light they belong to. sunVisible treats them the same way.
+struct FineLightGrid {
+    texture3d<uint> fine, mask, coarse, src;
+    int k;
+    float start;
+    bool blocked(float3 x, float3 d, float len) const {
+        int3 hit = fineHit(x * float(k), d, len * float(k), fine, mask, coarse);
+        return hit.x >= 0 && (src.read(uint3(hit)).r & 128) == 0;
+    }
+};
+
 // reference.DIRECT_METAL's sampling weight of one face, for a point with a normal.
 float faceWeight(float3 x, float3 nx, float3 c, float3 fn, float lum, float floor_w) {
     float3 d = c - x;
@@ -444,6 +463,69 @@ float4 directLight(float3 o, float3 nx, device const float* faces, int F, int S,
         float3 L = w * faceAt(faces, j, 2);
         float l = (L.x + L.y + L.z) / 3;
         acc += L; lsum += l; lsq += l * l;
+    }
+    float m = lsum / float(S);
+    return float4(acc / float(S), S > 1 ? max(lsq - float(S) * m * m, 0.0) / float(S - 1) / float(S) : 0);
+}
+
+// Light j of the lights buffer, 12 floats: its faces' center with its first face in w, its faces' low corner with
+// their count in w, then their high corner with its luminance in w. Its faces sit together in the faces buffer.
+float4 lightAt(device const float* l, int j, int k) { return float4(l[12 * j + 4 * k], l[12 * j + 4 * k + 1], l[12 * j + 4 * k + 2], l[12 * j + 4 * k + 3]); }
+
+// A light's sampling weight at a point: its luminance times its face count, by the cosine toward its center over
+// the squared distance, held at a voxel or more so a light right beside the point doesn't take every ray. A floor
+// keeps any light with a corner in front of the point reachable, so a big panel beside a point isn't missed.
+float lightWeight(float3 x, float3 nx, device const float* l, int j, float floor_w) {
+    float4 c = lightAt(l, j, 0), lo = lightAt(l, j, 1), hi = lightAt(l, j, 2);
+    float3 d = c.xyz - x;
+    float r2 = max(dot(d, d), 1.0f);
+    float w = hi.w * lo.w * max(dot(d, nx), 0.0f) / (r2 * sqrt(r2));
+    bool front = false;
+    for (int i = 0; i < 8; i++) {
+        float3 q = select(lo.xyz, hi.xyz, bool3(i & 1, i & 2, i & 4));
+        front = front || dot(q - x, nx) > 0;
+    }
+    return w + (front ? floor_w : 0.0f);
+}
+
+// directLight for an indirect model, which samples every light, panels and windows too, with hundreds of faces.
+// Looping over every face per ray, as directLight does, would cost several times today's frame. So a ray picks a
+// light by lightWeight, by S strata of one walk over the few lights, then one of its faces uniformly and a point on
+// that face. Same estimate in expectation, by a different sampling. Returns the variance in w, as directLight does.
+template <typename Grid>
+float4 directLights(float3 o, float3 nx, device const float* faces, device const float* lights, int L, int S,
+                    thread uint& st, Grid grid) {
+    if (L == 0 || S == 0) return 0;
+    float3 x = o + grid.start * nx;
+    float sum = 0;
+    for (int j = 0; j < L; j++) sum += lightWeight(x, nx, lights, j, 0);
+    float floor_w = 1e-2f * max(sum / float(L), 1e-12f), total = 0;
+    for (int j = 0; j < L; j++) total += lightWeight(x, nx, lights, j, floor_w);
+    if (total <= 0) return 0;
+    float3 acc = 0;
+    float lsum = 0, lsq = 0;
+    int j = 0;
+    float wj = lightWeight(x, nx, lights, 0, floor_w), cdf = wj;
+    for (int s = 0; s < S; s++) {
+        float target = (float(s) + rand01(st)) / float(S) * total;
+        while (cdf < target && j < L - 1) {
+            j++;
+            wj = lightWeight(x, nx, lights, j, floor_w);
+            cdf += wj;
+        }
+        int count = int(lightAt(lights, j, 1).w), f = int(lightAt(lights, j, 0).w) + min(int(rand01(st) * float(count)), count - 1);
+        float3 fn = faceAt(faces, f, 1);
+        float2 jit = float2(rand01(st), rand01(st)) - 0.5;
+        float3 tj = abs(fn.x) > 0.5 ? float3(0, jit.x, jit.y) : (abs(fn.y) > 0.5 ? float3(jit.x, 0, jit.y) : float3(jit.x, jit.y, 0));
+        float3 d = faceAt(faces, f, 0) + tj - x;
+        float r = max(length(d), 1e-6f);
+        d /= r;
+        float w = max(dot(d, nx), 0.0) * max(-dot(d, fn), 0.0) / (r * r) * float(count) / max(wj / total, 1e-30f);
+        if (w <= 0) continue;
+        if (grid.blocked(x, d, r - 1e-3)) continue;
+        float3 Lr = w * faceAt(faces, f, 2);
+        float l = (Lr.x + Lr.y + Lr.z) / 3;
+        acc += Lr; lsum += l; lsq += l * l;
     }
     float m = lsum / float(S);
     return float4(acc / float(S), S > 1 ? max(lsq - float(S) * m * m, 0.0) / float(S - 1) / float(S) : 0);
@@ -544,7 +626,7 @@ kernel void stamp(constant StampArgs& s [[buffer(0)]], constant GpuBox* boxes [[
     emission.write(e, g);
     if (s.writeInput) {
         uint m = n * n * n, v = (g.x * n + g.y) * n + g.z;
-        float3 es = e.rgb / s.scale;
+        float3 es = s.writeInput == 2 ? 0 : e.rgb / s.scale;  // 2: an indirect model, which reads the glow instead
         input[v] = es.r; input[m + v] = es.g; input[2 * m + v] = es.b;
         input[3 * m + v] = a.a; input[4 * m + v] = a.a; input[5 * m + v] = a.a;
         input[6 * m + v] = a.r; input[7 * m + v] = a.g; input[8 * m + v] = a.b;
@@ -560,9 +642,13 @@ kernel void stamp(constant StampArgs& s [[buffer(0)]], constant GpuBox* boxes [[
 // on, so neither the near-field rays nor the model count it.
 // The rays take the same fixed directions over the sun's disk as traceNear's, so the glowing voxels' share of
 // sun matches the soft patch.
-struct BounceArgs { float4 sun, sunE; float scale, gain; int k, writeInput; };
+// faces and lightRays: an indirect model's lights, whose direct light joins the sun's in the glow. indirect also
+// keeps the glow out of the input here: glowInput adds it once its mean is known.
+struct BounceArgs { float4 sun, sunE; float scale, gain; int k, writeInput, faces, lightRays, indirect, lights; };
 
 kernel void sunBounce(constant BounceArgs& b [[buffer(0)]], device float* input [[buffer(1)]],
+                      device const float* faces [[buffer(2)]], device atomic_float* glowSum [[buffer(3)]],
+                      device atomic_uint* glowCount [[buffer(4)]], device const float* lights [[buffer(5)]],
                       texture3d<float> albedo [[texture(0)]], texture3d<float> emission [[texture(1)]],
                       texture3d<float> small [[texture(2)]], texture3d<uint> fine [[texture(3)]],
                       texture3d<uint> mask [[texture(4)]], texture3d<uint> coarse [[texture(5)]],
@@ -572,8 +658,11 @@ kernel void sunBounce(constant BounceArgs& b [[buffer(0)]], device float* input 
     if (any(int3(g) >= n)) return;
     float4 a = albedo.read(g);
     float sum = 0;
+    float3 direct = 0;
     int open = 0;
-    if (b.sun.w > 0 && a.a > 0.5 && all(emission.read(g).rgb == 0)) {
+    uint st = pcg(g.x + 4096 * (g.y + 4096 * g.z));
+    bool sun = b.sun.w > 0;
+    if ((sun || b.faces > 0) && a.a > 0.5 && all(emission.read(g).rgb == 0)) {
         for (int f = 0; f < 6; f++) {
             int ax = f / 2;
             int3 dir = 0;
@@ -581,8 +670,14 @@ kernel void sunBounce(constant BounceArgs& b [[buffer(0)]], device float* input 
             int3 v = int3(g) + dir;
             if (any(v < 0) || any(v >= n) || albedo.read(uint3(v)).a > 0.5) continue;
             open++;
+            if (b.faces > 0) {
+                // reference.teacher_grid's direct light at the face's center: shadow rays to the lights' faces.
+                float3 p = float3(g) + 0.5 + 0.5 * float3(dir);
+                direct += directLights(p, float3(dir), faces, lights, b.lights, b.lightRays, st,
+                                       FineLightGrid{fine, mask, coarse, src, b.k, 1.5 / float(b.k)}).rgb;
+            }
             float c = dot(float3(dir), b.sun.xyz);
-            if (c <= 0) continue;
+            if (!sun || c <= 0) continue;
             float lit = 0;
             for (int i = 0; i < 16; i++) {
                 float3 p = float3(g) + 0.5 + 0.5 * float3(dir);
@@ -594,12 +689,31 @@ kernel void sunBounce(constant BounceArgs& b [[buffer(0)]], device float* input 
             sum += lit / 16;
         }
     }
-    float3 e = open > 0 ? b.gain * a.rgb * b.sunE.rgb * sum / (M_PI_F * float(open)) : 0;
+    float3 e = open > 0 ? b.gain * a.rgb * (b.sunE.rgb * sum + direct) / (M_PI_F * float(open)) : 0;
     out.write(float4(e, 0), g);
-    if (b.writeInput && any(e > 0)) {
+    float top = max(max(e.r, e.g), e.b);
+    if (b.indirect && top > 0) {
+        // train_decoder.room_scale's mean glow: the sum and count of each glowing voxel's brightest channel.
+        atomic_fetch_add_explicit(glowSum, top, memory_order_relaxed);
+        atomic_fetch_add_explicit(glowCount, 1u, memory_order_relaxed);
+    }
+    if (b.writeInput && !b.indirect && any(e > 0)) {
         uint m = uint(n * n * n), v = (g.x * uint(n) + g.y) * uint(n) + g.z;
         input[v] += e.r / b.scale; input[m + v] += e.g / b.scale; input[2 * m + v] += e.b / b.scale;
     }
+}
+
+// An indirect model's encoder input: the glow over its mean, train_decoder.room_scale's scale, in place of the
+// emission, which stamp leaves at zero for it.
+kernel void glowInput(device float* input [[buffer(0)]], device const float* glowSum [[buffer(1)]],
+                      device const uint* glowCount [[buffer(2)]], texture3d<float> glow [[texture(0)]],
+                      uint3 g [[thread_position_in_grid]]) {
+    uint n = glow.get_width();
+    if (any(g >= n)) return;
+    float s = glowCount[0] > 0 ? glowSum[0] / float(glowCount[0]) : 1;
+    float3 e = glow.read(g).rgb / s;
+    uint m = n * n * n, v = (g.x * n + g.y) * n + g.z;
+    input[v] = e.r; input[m + v] = e.g; input[2 * m + v] = e.b;
 }
 
 // One triangle that covers the screen.
@@ -771,7 +885,8 @@ kernel void decodePixels(constant Uniforms& u [[buffer(0)]], device const half* 
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    // A far-field model's E so far is its field F.
+    // A far-field model's E so far is its field F. An indirect model (far 2) has no B: its hits trace the glow.
+    if (u.far == 2) Bf = 0;
     if (u.far && diffuse) E = composeFar(nearTex.read(px), directTex.read(px).rgb, E, Bf);
     // The contact trial: a full model's irradiance darkened by the contact rays' visibility.
     if (u.contact && !u.far && diffuse) E *= nearTex.read(px).w;
@@ -845,6 +960,7 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (u.far == 2) Bf = 0;
     if (u.far && diffuse) E = composeFar(nearTex.read(px), directTex.read(px).rgb, E, Bf);
     // The contact trial: a full model's irradiance darkened by the contact rays' visibility.
     if (u.contact && !u.far && diffuse) E *= nearTex.read(px).w;
@@ -854,7 +970,17 @@ kernel void decodePixelsPerChannel(constant Uniforms& u [[buffer(0)]], device co
 // Whether a piece that moved since the last frame may have changed the traced parts at p: p is within the
 // near-field rays' 4 voxels of the space the piece moved through, or its shadow ray to the small lights' center
 // crosses that space, grown by the lights' radius.
-bool touchedByMove(float3 p, constant Uniforms& u) {
+// Whether the segment from p to c crosses the box from lo to hi.
+bool segmentHitsBox(float3 p, float3 c, float3 lo, float3 hi) {
+    float3 d = c - p;
+    float3 inv = 1 / select(d, float3(1e-7), abs(d) < 1e-7);
+    float3 t0 = (lo - p) * inv, t1 = (hi - p) * inv;
+    float3 a = min(t0, t1), b = max(t0, t1);
+    float tin = max(max(a.x, a.y), a.z), tout = min(min(b.x, b.y), b.z);
+    return tin <= tout && tout >= 0 && tin <= 1;
+}
+
+bool touchedByMove(float3 p, constant Uniforms& u, device const float* lights) {
     if (all(p >= u.moveLo.xyz - 4) && all(p <= u.moveHi.xyz + 4)) return true;
     if (u.sun.w > 0) {
         // The ray toward the sun, without end, against the space grown by a voxel for the disk's spread.
@@ -862,6 +988,16 @@ bool touchedByMove(float3 p, constant Uniforms& u) {
         float3 t0 = (u.moveLo.xyz - 1 - p) * inv, t1 = (u.moveHi.xyz + 1 - p) * inv;
         float3 a = min(t0, t1), b = max(t0, t1);
         if (max(max(a.x, a.y), a.z) <= min(min(b.x, b.y), b.z) && min(min(b.x, b.y), b.z) >= 0) return true;
+    }
+    if (u.far == 2) {
+        // An indirect model's lights include panels and windows, far apart, so one sphere around them all would
+        // mark nearly every pixel. Each light is tested on its own instead, grown by half its largest side.
+        for (int j = 0; j < u.lights; j++) {
+            float4 c = lightAt(lights, j, 0), lo = lightAt(lights, j, 1), hi = lightAt(lights, j, 2);
+            float g = 0.5 * max(max(hi.x - lo.x, hi.y - lo.y), hi.z - lo.z);
+            if (segmentHitsBox(p, c.xyz, u.moveLo.xyz - g, u.moveHi.xyz + g)) return true;
+        }
+        return false;
     }
     if (u.light.w < 0) return false;
     float3 d = u.light.xyz - p;
@@ -882,6 +1018,7 @@ bool touchedByMove(float3 p, constant Uniforms& u) {
 // near-field parts, the small lights' light, and the point with the frames averaged so far in w.
 // The history is unfiltered: the denoiser runs after it, on nearTex and directTex.
 kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* faces [[buffer(1)]],
+                      device const float* lights [[buffer(2)]],
                       texture2d<float> gpos [[texture(0)]], texture2d<float> gnrm [[texture(1)]],
                       texture3d<float> albedo [[texture(2)]], texture3d<float> emission [[texture(3)]],
                       texture3d<float> small [[texture(4)]], texture2d<float, access::write> nearTex [[texture(5)]],
@@ -899,8 +1036,10 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
     if (P.w != 1) { nearTex.write(0, px); directTex.write(0, px); histPosOut.write(0, px); return; }
     // A point whose traced parts a moved piece may have changed starts over, with 4 times the rays, so the
     // pixels around a dragged piece stay about as clean as before the history. The rest keep their history.
-    bool fresh = u.moveLo.w > 0 && touchedByMove(P.xyz, u);
-    int K = fresh ? 4 * u.rays : u.rays, S = fresh ? 4 * u.directRays : u.directRays;
+    bool fresh = u.moveLo.w > 0 && touchedByMove(P.xyz, u, lights);
+    // An indirect model's direct rays reach every light, windows across the room too, so they cost the most in a
+    // drag. Its fresh points take twice the rays, not four times: the denoiser takes the extra grain.
+    int K = fresh ? 4 * u.rays : u.rays, S = fresh ? (u.far == 2 ? 2 : 4) * u.directRays : u.directRays;
     // Where the point was in the last frame, and its history there, if that is the same point.
     int W = nearTex.get_width(), H = nearTex.get_height();
     int2 pp = int2(-1);
@@ -935,6 +1074,7 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
     float4 direct = 0;
     // The contact trial for a full model, which already learned the near field's light, keeps only the visibility.
     if (!u.far) near.xyz = 0;
+    else if (u.far == 2 && u.fine > 0) direct = directLights(P.xyz, nr, faces, lights, u.lights, S, st, FineLightGrid{fine, fineMask, fineCoarse, fineSource, u.fine, 1.5 / float(u.fine)});
     else direct = u.fine > 0 ? directLight(P.xyz, nr, faces, u.faces, S, st, FineGrid{fine, fineMask, fineCoarse, u.fine, 1.5 / float(u.fine)})
                              : directLight(q, nr, faces, u.faces, S, st, CoarseGrid{albedo, int(u.n)});
     if (u.far && u.sun.w > 0 && u.fine > 0) {

@@ -247,3 +247,91 @@ The learned part's mean, V F, over each candidate scale, from 16,384 points per 
 | **Spread (std of log10)** | 0.405 | 0.276 | **0.065** | 0.460 |
 
 The mean glow wins by far: the mean over glowing voxels of each one's brightest channel of `b`. Every room's normalized target lands between 1.1 and 2.1, sun rooms included. `room_scale` uses it with every light direct. The per-channel model's output starts at 1.5 of the scale for an indirect model, instead of 0.05.
+
+## Step 3: the field form
+
+The teacher's own V F on the living room and Cornell, against the best smooth field without V: V F averaged over each 2³ block of voxels, per normal. That is about the decoder's finest resolution. 4 points per face, 256 rays, with a second 256-ray trace as the noise floor:
+
+| Room | V F, smooth against per point | Effect on the total irradiance |
+|---|---|---|
+| Living room | 0.084 (noise 0.021) | 0.015 (noise 0.004) |
+| Cornell | 0.028 (noise 0.013) | 0.008 (noise 0.004) |
+| Rug under the coffee table (252 points) | 0.301 (noise 0.037) | **0.051** |
+
+V is 0.26 on the rug under the table. Overall a smooth field would do, but under the table it misses the total by 5.1%, just over the plan's 5% bar. So V stays, with E = direct + near-hit glow + V F, and so do the near rays.
+
+## Step 4: the app's direct light
+
+With indirect weights, `findSmallLights(every:)` takes every light. A light bigger than a small one is marked 64 in the mask instead of 255. The near hits skip any marked voxel's emission, since its light is direct now. The sun still passes a window's panel (`sunVisible` tests 255 only), as `reference.sky_of` has it. A big light keeps the teacher's faces, the ones that border an empty voxel. With the fine-grid rule that small lights use, a window's faces into its emitting frame counted the panel twice.
+
+**Sampling by light.** At first the per-pixel `directLight` looped over all 484 light faces twice per ray. That made a still frame 16.3 ms and a drag frame 55 ms at 2 rays. Each light now has a record of 12 floats: its faces' center and first face, their box and count, and its luminance. `directLights` picks a light by a cheap weight, then a face uniformly, then a point on it. At 256 rays it gives the per-face sampler's result, to 0.15% rel L1 and 1.0000 brightness.
+
+**Fine-grid visibility.** On the fine grid, a light's own emitting fine voxels (a window's glass, a bulb's mesh) sit in front of the room voxel's face that a shadow ray aims at. So `FineLightGrid` counts a hit on an emitting fine voxel as reaching the light, as `sunVisible` does for the sky. Without it, the window's light was blocked and the glow was 6% of the teacher's.
+
+**The move test.** `touchedByMove` used one sphere around all the small lights. With the window in it, nearly every pixel went fresh during a drag. An indirect model's lights are now tested one by one, each grown by half its largest side.
+
+**Rays.** Against 256 rays, after 32 frames of history:
+
+| Direct rays | Direct light, rel L1 | Picture, rel L1 | Picture, first frame |
+|---|---|---|---|
+| 4 | 0.0096 | 0.0012 | 0.0250 |
+| 2 | 0.0118 | 0.0017 | 0.0253 |
+
+2 rays are as clean as 4 once the denoiser has run, so an indirect model keeps the default 2. Its fresh points during a drag take twice the rays, not four times. The first-frame numbers don't exercise fresh points, so a moving piece's grain is unmeasured.
+
+## Step 5: the glow
+
+`sunBounce` now adds every light's direct light at each open face's center (16 rays, `directLights`) to the sun's. It writes the glow to the `sunEmission` texture, and its mean (the sum and count of each glowing voxel's brightest channel) to a small buffer. A new kernel, `glowInput`, writes glow over mean into the encoder's emission channels. `stamp` leaves the emission out of an indirect model's input. The near hits read the glow at their hit voxel. `--dump-glow` writes it out.
+
+Against the teacher's `b` on the app's living room, sun off:
+
+| | Total glow | Glowing voxels | Mean glow |
+|---|---|---|---|
+| App | 1,368 | 5,255 | 0.112 |
+| Teacher, 64³ | 865 | 4,758 | 0.078 |
+| Teacher on the app's 512³ fine grid | 973 | | |
+
+To tell geometry from a bug, the teacher's glow was recomputed on the app's own fine grid (`living_room_fine.bin`, with emitting fine voxels letting shadow rays through, as the app's rule does):
+
+- **Where both glow, they agree:** total ratio 0.979, median 1.005.
+- **The rest is 1,130 voxels the fine-grid teacher leaves dark,** which hold 388 of the app's 1,368. Their face centers start inside fine geometry. The app's `fineHit` lets a ray pass up to 3 fine voxels of the solid it starts in, by design. The teacher's `first_hit` stops at once.
+- **The 64³ teacher is darker still,** because the living room's voxelized window is more closed than its mesh. This is the same gap the sun showed (7.1% of pixels sunlit in the app, against 3.1% for the teacher).
+
+A procgen room has the same coarse and fine geometry, so neither gap can arise in training. A procgen room couldn't be loaded into the app, which draws meshes, so the plan's check on one was replaced by the fine-grid comparison above.
+
+## Step 6: the app's model path
+
+For indirect weights (`"target": "indirect"` in the JSON), `u.far` is 2:
+
+- The decoder reads one output per channel.
+- B is zero, and E = direct + near-hit glow + V F.
+- The model's scale is the glow mean from the upload that made the features. The CPU reads it in the upload's completion handler, so a frame never waits on the GPU.
+- Exposure stays on the emission scale.
+
+`weights_far` keeps its path. Its check against PyTorch is unchanged (0.0001 with the sun and no bounce, 0.0006 without the sun), and its picture is identical to before.
+
+Living room at 1080p:
+
+| Weights | Still frame | Smooth drag | Scene change |
+|---|---|---|---|
+| far | 12.34 ms | 19.80 ms | 14.26 ms |
+| indirect (untrained) | 12.61 ms | 21.84 ms | 15.68 ms |
+
+## Step 7: the bridge
+
+`out/decoder/model_indirect_init.pt` is the per-channel indirect model at initialization, exported as `out/demo/weights_indirect_init`. `export.py check` takes `--glow` (the app's `--dump-glow`) as the model's input, and `--scale` from `--dump-scene`'s printout.
+
+| Sun | Scale (mean glow) | Rel L1 | Brightness |
+|---|---|---|---|
+| On | 0.399 | 0.0000 | 1.0000 |
+| Off | 0.112 | 0.0000 | 1.0000 |
+
+The training side's evaluation also runs on an indirect model (`irradiance_error`, and the swap probe at 0.0000).
+
+## The run
+
+```
+uv run python train_decoder.py train --arch perchannel --channel-start 2 --level0 one --chairs 0.5 --tables 0.5 --sun-rooms 0.6 --direct all --target indirect --symmetries 4 --points 32768 --steps 40000 --tag _indirect
+```
+
+The room-size mix stays as it is (chairs rooms at 64³, others at 64³ one time in five). Target-making is faster than `_far_sun`'s, with no direct shadow rays per step. Each new pool room's traces take about 0.25 s longer for the 256 bounce rays. Once trained, run `demo/export.py weights out/decoder/model_indirect.pt out/demo/weights_indirect`, and the app picks the indirect path from the JSON.

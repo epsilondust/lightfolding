@@ -124,7 +124,7 @@ func savePNG(_ rgba: [UInt8], width: Int, height: Int, to path: String) {
 }
 
 // Usage: Demo [--n 32|64 | --room prefix] [--weights prefix] [--features prefix] then optionally, to render offscreen and exit:
-// --snapshot out.png, --dump-scene scene.bin, --dump-hits hits.bin, --dump-E E.bin.
+// --snapshot out.png, --dump-scene scene.bin, --dump-hits hits.bin, --dump-E E.bin, --dump-glow glow.bin.
 let args = CommandLine.arguments
 func arg(_ name: String) -> String? { args.firstIndex(of: name).map { args[$0 + 1] } }
 // --room loads a room from demo/living_room.py, at its own size, in place of the starter room.
@@ -138,6 +138,8 @@ func makeRenderer(_ device: MTLDevice) throws -> Renderer {
     if let x = arg("--exposure") { r.exposure = Float(x)! }
     // Rays per pixel for a far-field model: near-field rays (a square, as the teacher's) and shadow rays.
     if let x = arg("--rays") { r.rays = Int(x)! }
+    // An indirect model's direct light covers every light, panels and windows too. 2 shadow rays per pixel came out
+    // as clean as 4 after the history and the denoiser (notes/indirect-only.md), so it keeps the default 2.
     if let x = arg("--direct-rays") { r.directRays = Int(x)! }
     // The contact trial, and the fine grid its rays use (demo/export.py fine). The c key toggles it.
     if args.contains("--contact") { r.contact = true }
@@ -176,7 +178,7 @@ func bench(_ reps: Int = 20, _ f: () -> Double) -> (gpu: Double, wall: Double) {
     return (gpu.sorted()[reps / 2], wall.sorted()[reps / 2])
 }
 
-let offscreen = ["--snapshot", "--dump-scene", "--dump-hits", "--dump-E", "--dump-normals", "--dump-near", "--dump-direct", "--bench", "--drag"].contains { args.contains($0) }
+let offscreen = ["--snapshot", "--dump-scene", "--dump-hits", "--dump-E", "--dump-normals", "--dump-near", "--dump-direct", "--dump-glow", "--bench", "--drag"].contains { args.contains($0) }
 if offscreen {
     let r = try makeRenderer(MTLCreateSystemDefaultDevice()!)
     if let m = arg("--move") {
@@ -252,6 +254,8 @@ if offscreen {
         write((e + a).flatMap { [$0.x, $0.y, $0.z, $0.w] }, p)
         print("model scale \(r.modelScale(r.scale)), for export.py check --scale")
     }
+    // The glow of the directly lit voxels (sunBounce's output), for an indirect model's check: RGBA, x fastest.
+    if let p = arg("--dump-glow"), let g = r.sunEmission { write(r.readGrid(g), p) }
     if let p = arg("--dump-hits") { write(r.dump(mode: 1, width: 960, height: 720), p) }
     if let p = arg("--dump-E") { write(r.dump(mode: 2, width: 960, height: 720), p) }
     if let p = arg("--dump-normals") { write(r.dump(mode: 3, width: 960, height: 720), p) }  // meshes only

@@ -33,7 +33,7 @@ struct Uniforms {
     var mlp: (Int32, Int32, Int32, Int32, Int32, Int32) = (0, 0, 0, 0, 0, 0)
     var perChannel: Int32 = 0, far: Int32 = 0, inputs: Int32 = 70, rays: Int32 = 16
     var directRays: Int32 = 4, faces: Int32 = 0, seed: Int32 = 0, contact: Int32 = 0
-    var fine: Int32 = 0, history: Int32 = 0, sunHits: Int32 = 1, pad: Int32 = 0
+    var fine: Int32 = 0, history: Int32 = 0, sunHits: Int32 = 1, lights: Int32 = 0
     var sel = SIMD4<Float>(0, 1, 0, 0)  // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
     var prevEye = SIMD4<Float>(), prevForward = SIMD4<Float>(), prevRight = SIMD4<Float>(), prevUp = SIMD4<Float>()
     var moveLo = SIMD4<Float>(), moveHi = SIMD4<Float>(), light = SIMD4<Float>(0, 0, 0, -1)
@@ -57,8 +57,11 @@ struct Weights {
     let arch: String
     let channelStart: Int
     /// "full" for a model that gives all the irradiance, "far" for one trained with --target far, whose
-    /// lighting the app completes by tracing. Files from before the far-field target are full.
+    /// lighting the app completes by tracing. Files from before the far-field target are full. "indirect" for one
+    /// trained with --target indirect: the app traces every light's direct light, and the model gives only the far
+    /// field's indirect light F, read from the glow of the directly lit voxels. See notes/indirect-only.md.
     let target: String
+    var traced: Bool { target != "full" }
     /// true for a model trained on sun rooms (--sun-rooms). Its scale counts the sun, and its bounce field holds
     /// the sun's bounce, so the near-field hits leave it out. Files from before the sun rooms are false.
     let sun: Bool
@@ -138,6 +141,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// on sun rooms adds the sun's irradiance in its brightest channel while the sun shines, as train_decoder's
     /// room_scale does. The sun's own uniforms and the exposure stay on the emission's scale.
     func modelScale(_ scale: Float) -> Float {
+        if weights?.target == "indirect" { return glowScale }
         let (sun, sunE) = sunUniforms(scale: scale)
         return weights?.sun == true && sun.w > 0 ? scale + max(sunE.x, sunE.y, sunE.z) : scale
     }
@@ -145,7 +149,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func sunUniforms(scale: Float) -> (SIMD4<Float>, SIMD4<Float>) {
         let az = sunAngles.x * .pi / 180, el = sunAngles.y * .pi / 180
         let L = SIMD3<Float>(cos(el) * cos(az), sin(el), cos(el) * sin(az))
-        let on = sunOn && weights?.target == "far" && fineSource != nil
+        let on = sunOn && weights?.traced == true && fineSource != nil
         return (SIMD4(L, on ? 1 : 0), SIMD4(Renderer.sunColor * sunPower * .pi * scale, cos(sunSize / 2 * .pi / 180)))
     }
     /// The sun's shadow map of the meshes, which shadows the sun that traceNear adds. It is drawn again only when
@@ -183,6 +187,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     var nearTex: MTLTexture?, directTex: MTLTexture?
     /// The small lights, for a far-field model: their faces (center, normal, radiance), and a mask of their voxels.
     var facesBuffer: MTLBuffer?, faceCount = 0
+    /// Each light's record for directLights: its faces' center and first face, low corner and face count, high
+    /// corner and luminance, 12 floats. An indirect model's lights sample by light, then by face.
+    var lightsBuffer: MTLBuffer?, lightCount = 0
     /// The small lights' faces' center, and the radius that holds them in w, or -1 without small lights.
     var lightSphere = SIMD4<Float>(0, 0, 0, -1)
     var smallMask: MTLTexture?
@@ -222,6 +229,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     var fineShift: [SIMD4<Int32>] = []
     let stampFinePipeline: MTLComputePipelineState, maskFinePipeline: MTLComputePipelineState
     let sunBouncePipeline: MTLComputePipelineState
+    let glowInputPipeline: MTLComputePipelineState
+    /// An indirect model's mean glow, train_decoder.room_scale's scale: its sum (float) and count (uint) from sunBounce.
+    let glowStats: MTLBuffer
+    var glowScale: Float = 1
     /// The fine grid and masks again, stamped by each scene change for sunBounce. The scene change runs on its
     /// own queue, so it can't read the frame's grid while a frame may be stamping it.
     var bounceFine: MTLTexture?, bounceMask: MTLTexture?, bounceCoarse: MTLTexture?
@@ -270,6 +281,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         stampFinePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "stampFine")!)
         maskFinePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "maskFine")!)
         sunBouncePipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "sunBounce")!)
+        glowInputPipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "glowInput")!)
+        glowStats = device.makeBuffer(length: 8, options: .storageModeShared)!
         if let p = scene.meshPrefix { mesh = try RoomMesh(device: device, prefix: p) }
         encodeQueue = device.makeCommandQueue()!
         self.scene = scene
@@ -297,7 +310,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         // The back set's feature textures were made before the weights loaded, at the joint network's sizes.
         if back!.features.map(\.width) != featureSizes(n) { back!.features = makeFeatures(n) }
         let set = back!
-        if weights?.target == "far" { findSmallLights() }
+        if weights?.traced == true { findSmallLights(every: weights!.target == "indirect") }
+        let indirect = weights?.target == "indirect"
         let useEncoder = weights != nil && !featuresFromFile
         if useEncoder && encoder?.n != n { encoder = try! Encoder(device: device, weights: weights!, n: n) }
         if roomBuffers == nil { makeRoomBuffers() }
@@ -306,7 +320,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let newScale = max(scene.boxes.map { $0.emission.max() }.max() ?? 0, room.baseScale)
         let start = CACurrentMediaTime()
         let cb = MPSCommandBuffer(from: encodeQueue)
-        var args = StampArgs(n: UInt32(n), count: UInt32(scene.boxes.count), writeInput: useEncoder ? 1 : 0,
+        var args = StampArgs(n: UInt32(n), count: UInt32(scene.boxes.count), writeInput: useEncoder ? (indirect ? 2 : 1) : 0,
                              hasBase: scene.hasBase ? 1 : 0, scale: modelScale(newScale))
         var boxes = scene.boxes.map { b in
             GpuBox(lo: SIMD4(SIMD3<Float>(b.lo), 0), hi: SIMD4(SIMD3<Float>(b.hi), 0), albedo: SIMD4(b.albedo, 1),
@@ -327,12 +341,27 @@ final class Renderer: NSObject, MTKViewDelegate {
             encodeFineStamp(enc, shift: fineShifts(), fine: fine, mask: mask, coarse: coarse)
             let (sun, sunE) = sunUniforms(scale: newScale)
             var b = BounceArgs(sun: sun, sunE: sunE, scale: modelScale(newScale), gain: bounceGain, k: Int32(src.width / n),
-                               writeInput: useEncoder ? 1 : 0)
+                               writeInput: useEncoder ? 1 : 0, faces: indirect ? Int32(faceCount) : 0, lightRays: 16,
+                               indirect: indirect ? 1 : 0, lights: Int32(lightCount))
+            // The mean glow's sum and count start at zero. Only one upload runs at a time, so one buffer serves.
+            memset(glowStats.contents(), 0, 8)
             enc.setComputePipelineState(sunBouncePipeline)
             enc.setBytes(&b, length: MemoryLayout<BounceArgs>.stride, index: 0)
             enc.setBuffer(encoder?.inputBuffer ?? device.makeBuffer(length: 16), offset: 0, index: 1)
+            enc.setBuffer(facesBuffer ?? device.makeBuffer(length: 36), offset: 0, index: 2)
+            enc.setBuffer(glowStats, offset: 0, index: 3)
+            enc.setBuffer(glowStats, offset: 4, index: 4)
+            enc.setBuffer(lightsBuffer ?? device.makeBuffer(length: 48), offset: 0, index: 5)
             enc.setTextures([set.albedo, set.emission, small, fine, mask, coarse, src, set.sun], range: 0..<8)
             enc.dispatchThreads(MTLSize(width: n, height: n, depth: n), threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
+            if indirect && useEncoder {
+                enc.setComputePipelineState(glowInputPipeline)
+                enc.setBuffer(encoder!.inputBuffer, offset: 0, index: 0)
+                enc.setBuffer(glowStats, offset: 0, index: 1)
+                enc.setBuffer(glowStats, offset: 4, index: 2)
+                enc.setTexture(set.sun, index: 0)
+                enc.dispatchThreads(MTLSize(width: n, height: n, depth: n), threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
+            }
         }
         enc.endEncoding()
         if useEncoder { encoder!.encode(to: cb, into: set.features) }
@@ -342,6 +371,12 @@ final class Renderer: NSObject, MTKViewDelegate {
             // The finished set goes to the front, and the old front becomes the next back set.
             let old = (albedo, emission, features, sunEmission)
             (albedo, emission, scale, sunEmission) = (set.albedo, set.emission, newScale, set.sun)
+            if indirect {
+                // The mean glow this upload measured, which its features were normalized by.
+                let p = glowStats.contents()
+                let count = p.load(fromByteOffset: 4, as: UInt32.self)
+                glowScale = count > 0 ? p.load(as: Float.self) / Float(count) : 1
+            }
             if useEncoder { features = set.features }
             if let a = old.0, let e = old.1 {
                 back = Volume(albedo: a, emission: e, features: useEncoder && old.2.count == 16 ? old.2 : makeFeatures(n),
@@ -444,6 +479,20 @@ final class Renderer: NSObject, MTKViewDelegate {
                                   sprites: buffer(scene.sprites), baseScale: baseScale)
     }
 
+    /// A 3D rgba32Float texture's contents, x fastest, by a blit into a shared buffer, whatever its storage mode.
+    func readGrid(_ t: MTLTexture) -> [Float] {
+        let n = t.width, bytes = 16 * n * n * n
+        let buf = device.makeBuffer(length: bytes, options: .storageModeShared)!
+        let cb = encodeQueue.makeCommandBuffer()!, blit = cb.makeBlitCommandEncoder()!
+        blit.copy(from: t, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: n, height: n, depth: n), to: buf, destinationOffset: 0,
+                  destinationBytesPerRow: 16 * n, destinationBytesPerImage: 16 * n * n)
+        blit.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        return Array(UnsafeBufferPointer(start: buf.contents().bindMemory(to: Float.self, capacity: 4 * n * n * n), count: 4 * n * n * n))
+    }
+
     func makeSet(_ n: Int) -> Volume {
         func grid() -> MTLTexture {
             let d = MTLTextureDescriptor()
@@ -478,11 +527,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// the room voxels around its bulb, which would leave only the faces facing out of the shade's opening, and
     /// the inside of the shade dark. On the fine grid there is air between the two, and the fine shadow rays
     /// decide what each face lights.
-    func findSmallLights() {
+    func findSmallLights(every: Bool = false) {
         let n = scene.n, (emission, albedo) = scene.voxelize()
         let lit = emission.map { $0.x + $0.y + $0.z > 0 }
         var group = [Int](repeating: -1, count: n * n * n)
-        var faces: [Float] = [], mask = [UInt8](repeating: 0, count: n * n * n)
+        var faces: [Float] = [], lights: [Float] = [], mask = [UInt8](repeating: 0, count: n * n * n)
         let index = { (v: SIMD3<Int>) in (v.z * n + v.y) * n + v.x }
         for start in 0..<lit.count where lit[start] && group[start] < 0 {
             // Flood the group from start, keeping its voxels and its bounding box.
@@ -500,21 +549,40 @@ final class Renderer: NSObject, MTKViewDelegate {
                     if lit[j] && group[j] < 0 { group[j] = start; stack.append(j) }
                 } } }
             }
-            guard (hi &- lo &+ 1).max() <= 3 * n / 32 else { continue }
+            // An indirect model samples every light directly. A light bigger than a small one is marked 64, not
+            // 255, so the sun still passes through a window's panel (sunVisible), as reference.sky_of has it.
+            let small = (hi &- lo &+ 1).max() <= 3 * n / 32
+            guard small || every else { continue }
+            let first = faces.count / 9
             for v in members {
                 let e = emission[index(v)]
-                mask[index(v)] = 255
+                mask[index(v)] = small ? 255 : 64
                 for axis in 0..<3 { for sign in [1, -1] {
                     var d = SIMD3<Int>.zero
                     d[axis] = sign
                     let w = v &+ d
-                    guard all(w .>= 0), all(w .< n), fineSource == nil ? albedo[index(w)].w == 0 : group[index(w)] != start else { continue }
+                    // A big light keeps reference.small_lights' rule, faces that border an empty voxel: a window's
+                    // faces into its emitting frame would count the panel twice.
+                    guard all(w .>= 0), all(w .< n), fineSource == nil || !small ? albedo[index(w)].w == 0 : group[index(w)] != start else { continue }
                     let c = SIMD3<Float>(v) + 0.5 + 0.5 * SIMD3<Float>(d)
                     faces += [c.x, c.y, c.z, Float(d.x), Float(d.y), Float(d.z), e.x, e.y, e.z]
                 } }
             }
+            // The light's record, from the faces it just added.
+            let count = faces.count / 9 - first
+            if count > 0 {
+                var c = SIMD3<Float>.zero, lo = SIMD3<Float>(repeating: .infinity), hi = -lo, lum: Float = 0
+                for f in first..<first + count {
+                    let p = SIMD3(faces[9 * f], faces[9 * f + 1], faces[9 * f + 2])
+                    c += p / Float(count); lo = simd_min(lo, p - 0.5); hi = simd_max(hi, p + 0.5)
+                    lum += (faces[9 * f + 6] + faces[9 * f + 7] + faces[9 * f + 8]) / 3 / Float(count)
+                }
+                lights += [c.x, c.y, c.z, Float(first), lo.x, lo.y, lo.z, Float(count), hi.x, hi.y, hi.z, lum]
+            }
         }
         faceCount = faces.count / 9
+        lightCount = lights.count / 12
+        lightsBuffer = lights.isEmpty ? device.makeBuffer(length: 48) : device.makeBuffer(bytes: lights, length: lights.count * 4)
         let centers = (0..<faceCount).map { SIMD3<Float>(faces[9 * $0], faces[9 * $0 + 1], faces[9 * $0 + 2]) }
         if let first = centers.first {
             let lo = centers.reduce(first, simd_min), hi = centers.reduce(first, simd_max)
@@ -619,11 +687,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let w = weights {
             u.mlp = w.mlpOffsets
             u.perChannel = w.arch == "perchannel" ? 1 : 0
-            u.far = w.target == "far" ? 1 : 0
-            u.sunHits = w.sun ? 0 : 1
+            u.far = w.target == "far" ? 1 : (w.target == "indirect" ? 2 : 0)
+            // An indirect model's hits trace the glow from every light, which stands in for B.
+            u.sunHits = w.sun && w.target == "far" ? 0 : 1
             u.inputs = Int32(w.inputs)
         }
-        u.rays = Int32(rays); u.directRays = Int32(directRays); u.faces = Int32(faceCount)
+        u.rays = Int32(rays); u.directRays = Int32(directRays); u.faces = Int32(faceCount); u.lights = Int32(lightCount)
         u.contact = contact ? 1 : 0
         if let f = fineSource { u.fine = Int32(f.width / scene.n) }
         if let mesh {
@@ -696,7 +765,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.drawPrimitives(type: .triangle, vertexStart: d.first, vertexCount: d.count)
         }
         enc.endEncoding()
-        if lit && (u.far == 1 || u.contact == 1), fineSource != nil, let fine = fineGrid, let mask = fineMask, let coarse = fineCoarse {
+        if lit && (u.far != 0 || u.contact == 1), fineSource != nil, let fine = fineGrid, let mask = fineMask, let coarse = fineCoarse {
             // The fine grid with each piece moved by as much as its box, then its mask, in the frame's own
             // command buffer, so the near-field and shadow rays move with the meshes. About 1 ms, on frames where a piece moved,
             // which during a drag is most frames: a piece moves by the nearest fine voxel, an eighth of a voxel.
@@ -708,7 +777,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 enc.endEncoding()
             }
         }
-        if lit && (u.far == 1 || u.contact == 1) {
+        if lit && (u.far != 0 || u.contact == 1) {
             // A far-field model's traced parts first, or the contact rays, one thread per pixel.
             // Only the shaded frames build on the history. The dump modes trace one fixed frame from scratch, so
             // that demo/export.py check gets the same rays in each of its dumps.
@@ -741,6 +810,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             t.setComputePipelineState(tracePipeline)
             t.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
             t.setBuffer(facesBuffer ?? device.makeBuffer(length: 36), offset: 0, index: 1)
+            t.setBuffer(lightsBuffer ?? device.makeBuffer(length: 48), offset: 0, index: 2)
             t.setTextures([gbuffer[0], gbuffer[1], albedo, emission, smallMask ?? albedo, nearTex, directTex, fineGrid ?? albedo, fineMask ?? albedo, fineSource ?? albedo, fineCoarse ?? albedo], range: 0..<11)
             t.setTextures(Array(history[last..<last + 3] + history[next..<next + 3]), range: 11..<17)
             t.setTexture(sunEmission ?? zeroGrid(1), index: 17)
@@ -937,4 +1007,5 @@ struct GpuBox {
 /// Must match BounceArgs in Shaders.swift.
 struct BounceArgs {
     var sun: SIMD4<Float>, sunE: SIMD4<Float>, scale: Float, gain: Float, k: Int32, writeInput: Int32
+    var faces: Int32, lightRays: Int32, indirect: Int32, lights: Int32
 }

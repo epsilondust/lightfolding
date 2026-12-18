@@ -103,11 +103,16 @@ def main():
     if sys.argv[1] == "near":
         near_check()
         return
-    # --scale S overrides the room's scale, for a sun-trained model with the sun on: the app prints it.
-    scale = None
+    # --scale S overrides the room's scale, for a sun-trained model with the sun on, or an indirect model: the app
+    # prints it. --glow G gives an indirect model its input, the glow the app dumped with --dump-glow.
+    scale = glow = None
     if "--scale" in sys.argv:
         i = sys.argv.index("--scale")
         scale = float(sys.argv[i + 1])
+        del sys.argv[i:i + 2]
+    if "--glow" in sys.argv:
+        i = sys.argv.index("--glow")
+        glow = sys.argv[i + 1]
         del sys.argv[i:i + 2]
     cmd, ck = sys.argv[1], sys.argv[2]
     model = D.load(ck.removeprefix("out/decoder/model").removesuffix(".pt"))
@@ -131,6 +136,10 @@ def main():
         return
     scene = load_scene(sys.argv[3])
     scale = scale or scene["emission"].max().item()
+    if glow:
+        n = scene["emission"].shape[0]
+        g = np.fromfile(glow, np.float32).reshape(n, n, n, 4).transpose(2, 1, 0, 3)[..., :3]  # [z, y, x] to [x, y, z]
+        scene["bounce"] = torch.from_numpy(np.ascontiguousarray(g)).to(D.DEV)
     with torch.no_grad():
         feats = model.encode(scene, scale)
     if cmd == "features":
@@ -145,7 +154,7 @@ def main():
     E_app = torch.from_numpy(np.fromfile(sys.argv[5], np.float32).reshape(-1, 4)[:, :3]).to(D.DEV)
     ok = hits[:, 3] >= 0
     with torch.no_grad():
-        if model.target == "far":
+        if model.target != "full":
             # The app runs a far-field model once per pixel, at the point snapped onto its face, with that face's
             # normal, and composes the result with its own traced parts.
             # Mesh pixels come with the normals file, voxel pixels with their normal's index in the hits file.
@@ -153,7 +162,8 @@ def main():
             nrm = torch.nn.functional.normalize(read(sys.argv[6], ok)[:, :3], dim=-1) if mesh else D.NORMALS.to(D.DEV)[hits[ok, 3].long()]
             q, e = snap(hits[ok, :3], nrm, scene, read(sys.argv[6], ok)[:, 3].round().long() if mesh else None)
             nf, direct = read(sys.argv[6 + mesh], ok), read(sys.argv[7 + mesh], ok)[:, :3]
-            E = D.compose(model.decode(feats, q, e, scale), dict(emit=nf[:, :3], V=nf[:, 3], direct=direct))
+            # The app's near part holds its hits' emission and, for an indirect model, their glow, all in emit.
+            E = D.compose(model.decode(feats, q, e, scale), dict(emit=nf[:, :3], V=nf[:, 3], direct=direct, bounce=0))
         elif len(sys.argv) > 6:
             # Mesh pixels: hits hold the point and 1, and the normals file holds any unit normal.
             nrm = torch.from_numpy(np.fromfile(sys.argv[6], np.float32).reshape(-1, 4)[:, :3]).to(D.DEV)[ok]
