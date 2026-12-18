@@ -837,3 +837,41 @@ The sun rooms did what they were for. The model now handles sunlit rooms, and th
 The cost is the never-trained rooms, which lost 30–50% of their brightness. Both are lit by one ceiling panel, with no sun. One possible cause is the new loss scale. Sun rooms are scaled by their sun, so their indoor lighting counts for less in the loss. That could teach the model to expect less bounce light per unit of emission. That is a guess and has not been tested.
 
 The coffee table's shadow is the same in both far models, about 10% shallower than the teacher's.
+
+## The app runs the sun-room model (Dec 18)
+
+`out/demo/weights_far_sun` is `model_far_sun.pt`, exported as `weights_far` was. `weights_far` is unchanged. The export now writes `"sun": true` into the weights' JSON for a model trained with `--sun-rooms`, and the app reads it as `Weights.sun`. Files without it are false, so `weights_far` runs exactly as before.
+
+For a sun-trained model the app changes two things:
+
+- **Scale.** While the sun shines, `Renderer.modelScale` adds the sun's irradiance in its brightest channel to the brightest emission, as `room_scale` does in training. The encoder's input, the sun's glow in that input, and the decoder's output all use it. The sun's own uniforms stay on the emission's scale. So does the exposure: the frame divides the sun's share back out, so the picture's level doesn't jump when the sun is toggled. With the sun off, the scale is the brightest emission, as before. For the living room it is 125.1 with the sun on, which is 12 × (1 + 3π), and 12 with it off.
+- **No double count.** A new uniform, `sunHits`, is 0 for a sun-trained model. `fineEmission` then leaves `sunEmission` out of the near-field hits, because the model's B already holds the sun's bounce. The encoder still reads the glow.
+
+`export.py check` takes `--scale` for the sun-on case, and `--dump-scene` prints the scale to pass.
+
+### Checks
+
+The app against the PyTorch decoder, on the living room:
+
+| Weights | Sun | Rel L1 | Brightness |
+|---|---|---|---|
+| far_sun | on, `--bounce-gain 0` | 0.0001 | 1.0000 |
+| far_sun | off | 0.0010 | 0.9993 |
+| far | on, `--bounce-gain 0` | 0.0001 | 1.0000 |
+| far | off | 0.0006 | 0.9999 |
+
+The trainer's 0.427 and 0.92 are a picture score on `living_room_64.npz` without a sun. The app can't reproduce that number: its room is voxelized from the meshes, and its picture has no cascade counterpart. So instead, the split teacher was built on the app's own dumped room, with the app's sun when on, and compared at 65,536 of the app's pixels snapped onto their faces:
+
+| Weights | Sun | Rel L1 | Brightness |
+|---|---|---|---|
+| far_sun | on | 1.473 | 2.26 |
+| far_sun | off | 1.338 | 1.80 |
+| far | on | 1.536 | 2.35 |
+| far | off | 0.872 | 1.42 |
+
+- Without the sun, `_far` is 1.42 times the teacher here, close to the trainer's voxel-face score for the living room (1.45). `_far_sun` is 1.80 on this room, against the trainer's 1.37 on the npz.
+- With the sun, most of the gap is the direct sun, not the model. The app's shadow map lights 7.1% of the pixels, and the teacher's 64³ shadow rays only 3.1%, nearly all inside the app's patch. The app's direct term averages 2.91 there, the teacher's 1.17. The coarse window lets less sun through than the mesh shadow map does.
+
+`out/demo/living_room_far_vs_far_sun.png` shows both models with the sun on, `_far` on the left. `_far_sun` is dimmer away from the sun patch. It also puts a reddish glow on the right-hand wall and on the ground outside the room's corner.
+
+Frame times at 1080p are the same for both: 12.21 ms on a still frame and 19.55 ms during a smooth drag for `_far_sun`, against 12.24 ms and 19.56 ms for `_far`.

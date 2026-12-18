@@ -33,7 +33,7 @@ struct Uniforms {
     var mlp: (Int32, Int32, Int32, Int32, Int32, Int32) = (0, 0, 0, 0, 0, 0)
     var perChannel: Int32 = 0, far: Int32 = 0, inputs: Int32 = 70, rays: Int32 = 16
     var directRays: Int32 = 4, faces: Int32 = 0, seed: Int32 = 0, contact: Int32 = 0
-    var fine: Int32 = 0, history: Int32 = 0, pad: (Int32, Int32) = (0, 0)
+    var fine: Int32 = 0, history: Int32 = 0, sunHits: Int32 = 1, pad: Int32 = 0
     var sel = SIMD4<Float>(0, 1, 0, 0)  // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
     var prevEye = SIMD4<Float>(), prevForward = SIMD4<Float>(), prevRight = SIMD4<Float>(), prevUp = SIMD4<Float>()
     var moveLo = SIMD4<Float>(), moveHi = SIMD4<Float>(), light = SIMD4<Float>(0, 0, 0, -1)
@@ -59,6 +59,9 @@ struct Weights {
     /// "full" for a model that gives all the irradiance, "far" for one trained with --target far, whose
     /// lighting the app completes by tracing. Files from before the far-field target are full.
     let target: String
+    /// true for a model trained on sun rooms (--sun-rooms). Its scale counts the sun, and its bounce field holds
+    /// the sun's bounce, so the near-field hits leave it out. Files from before the sun rooms are false.
+    let sun: Bool
     /// The MLP's inputs: with the 3 offset inputs of older checkpoints, or without them.
     var inputs: Int { shapes["mlp.0.weight"]![1] }
 
@@ -71,6 +74,7 @@ struct Weights {
         arch = meta["arch"] as? String ?? "joint"
         channelStart = meta["channel_start"] as? Int ?? 1
         target = meta["target"] as? String ?? "full"
+        sun = meta["sun"] as? Bool ?? false
         // The shaders bind 16 feature textures. Starting the channel trunk at level 2 fills exactly 16: two each
         // for the shared levels 0 and 1, and two per channel for levels 2 and 3.
         // shortcut: per-channel models with channel start 2 only. Another start needs a different texture layout.
@@ -130,6 +134,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// distance from what casts them. --sun-size sets it, and 0 gives a sharp sun.
     var sunAngles = SIMD2<Float>(160, 35), sunPower: Float = 3, sunOn = true, bounceGain: Float = 1, sunSize: Float = 4
     static let sunColor = SIMD3<Float>(1, 0.9, 0.75)
+    /// The scale the model reads and writes light in, for a room whose brightest emission is scale. A model trained
+    /// on sun rooms adds the sun's irradiance in its brightest channel while the sun shines, as train_decoder's
+    /// room_scale does. The sun's own uniforms and the exposure stay on the emission's scale.
+    func modelScale(_ scale: Float) -> Float {
+        let (sun, sunE) = sunUniforms(scale: scale)
+        return weights?.sun == true && sun.w > 0 ? scale + max(sunE.x, sunE.y, sunE.z) : scale
+    }
     /// The sun's direction, with w 1 when it shines, and its irradiance, for a room whose brightest emission is scale.
     func sunUniforms(scale: Float) -> (SIMD4<Float>, SIMD4<Float>) {
         let az = sunAngles.x * .pi / 180, el = sunAngles.y * .pi / 180
@@ -296,7 +307,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let start = CACurrentMediaTime()
         let cb = MPSCommandBuffer(from: encodeQueue)
         var args = StampArgs(n: UInt32(n), count: UInt32(scene.boxes.count), writeInput: useEncoder ? 1 : 0,
-                             hasBase: scene.hasBase ? 1 : 0, scale: newScale)
+                             hasBase: scene.hasBase ? 1 : 0, scale: modelScale(newScale))
         var boxes = scene.boxes.map { b in
             GpuBox(lo: SIMD4(SIMD3<Float>(b.lo), 0), hi: SIMD4(SIMD3<Float>(b.hi), 0), albedo: SIMD4(b.albedo, 1),
                    emission: SIMD4(b.emission, 0), sprite: SIMD4(b.sprite, 0, 0, 0))
@@ -315,7 +326,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             // runs on every scene change, so it follows a moved piece, and writes zeros when the sun is off.
             encodeFineStamp(enc, shift: fineShifts(), fine: fine, mask: mask, coarse: coarse)
             let (sun, sunE) = sunUniforms(scale: newScale)
-            var b = BounceArgs(sun: sun, sunE: sunE, scale: newScale, gain: bounceGain, k: Int32(src.width / n),
+            var b = BounceArgs(sun: sun, sunE: sunE, scale: modelScale(newScale), gain: bounceGain, k: Int32(src.width / n),
                                writeInput: useEncoder ? 1 : 0)
             enc.setComputePipelineState(sunBouncePipeline)
             enc.setBytes(&b, length: MemoryLayout<BounceArgs>.stride, index: 0)
@@ -597,17 +608,19 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     func encode(_ cb: MTLCommandBuffer, pass: MTLRenderPassDescriptor, size: CGSize, mode: Int32 = 0) {
-        var u = Uniforms(camera, n: scene.n, aspect: Float(size.width / size.height), scale: scale)
+        var u = Uniforms(camera, n: scene.n, aspect: Float(size.width / size.height), scale: modelScale(scale))
         u.mode = mode
         // The stamp marks each voxel with its box, so the tint follows the drawn set even mid-drag.
         if let i = selected { u.sel.x = Float(i + 1) }
-        u.sel.y = exposure
+        // The shaders expose by u.scale. Undo the sun's share in it, so the picture's level stays on the emission.
+        u.sel.y = exposure * u.scale / scale
         let lit = weights != nil && features.count == 16
         u.lit = lit ? 1 : 0
         if let w = weights {
             u.mlp = w.mlpOffsets
             u.perChannel = w.arch == "perchannel" ? 1 : 0
             u.far = w.target == "far" ? 1 : 0
+            u.sunHits = w.sun ? 0 : 1
             u.inputs = Int32(w.inputs)
         }
         u.rays = Int32(rays); u.directRays = Int32(directRays); u.faces = Int32(faceCount)

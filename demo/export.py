@@ -103,6 +103,12 @@ def main():
     if sys.argv[1] == "near":
         near_check()
         return
+    # --scale S overrides the room's scale, for a sun-trained model with the sun on: the app prints it.
+    scale = None
+    if "--scale" in sys.argv:
+        i = sys.argv.index("--scale")
+        scale = float(sys.argv[i + 1])
+        del sys.argv[i:i + 2]
     cmd, ck = sys.argv[1], sys.argv[2]
     model = D.load(ck.removeprefix("out/decoder/model").removesuffix(".pt"))
     if cmd == "weights":
@@ -116,13 +122,15 @@ def main():
         # The app reads arch to pick its encoder graph and decoder kernel. Old files without it are joint.
         arch = "perchannel" if isinstance(model, D.PerChannel) else "joint"
         meta = {"arch": arch, "target": model.target, "level0": model.level0, "feat": getattr(model, "fc", D.FEAT), "levels": D.LEVELS, "tensors": layout}
+        # A model trained on sun rooms reads light on a scale that counts the sun, and learned the sun's bounce.
+        meta["sun"] = torch.load(ck).get("sun_rooms", 0) > 0
         if arch == "perchannel":
             meta["channel_start"] = model.first
         json.dump(meta, open(sys.argv[3] + ".json", "w"), indent=1)
         print(f"wrote {sys.argv[3]}.bin ({off} floats) and .json, {arch}, level0 {model.level0}")
         return
     scene = load_scene(sys.argv[3])
-    scale = scene["emission"].max().item()
+    scale = scale or scene["emission"].max().item()
     with torch.no_grad():
         feats = model.encode(scene, scale)
     if cmd == "features":

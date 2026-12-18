@@ -19,7 +19,8 @@ struct Uniforms {
     int contact;                    // 1 to darken a full model's irradiance by its contact rays' visibility, the trial
     int fine;                       // fine voxels per voxel in the rays' fine grid, or 0 to use the room's own
     int history;                    // frames the traced parts average over, or 0 to drop the history, see traceNear
-    int pad[2];
+    int sunHits;                    // 1 to add the sun's bounce to near-field hits, 0 for a model that learned it
+    int pad;
     float4 sel;                     // x: the selected box's index plus 1, or 0 for none; y: exposure multiplier
     // The last frame's camera, for finding where a point was on screen: eye, then forward with tanHalfFov in w,
     // right with aspect in w, and up.
@@ -258,12 +259,13 @@ int3 fineHit(float3 a, float3 d, float len, texture3d<uint> fine, texture3d<uint
 // into room voxels the coarse pass left empty.
 // shortcut: src is read where the ray hit, unmoved, so a moved piece's own emission stays behind. No piece of the
 // living room emits; read it through the piece's shift if one ever does.
-// sunEmission is the sun's light that the hit's room voxel reflects, from sunBounce. It adds to any voxel's own.
+// sunEmission is the sun's light that the hit's room voxel reflects, from sunBounce. It adds to any voxel's own
+// when sunGain is 1. A model trained on sun rooms already has it in its bounce field B, so it gets sunGain 0.
 float3 fineEmission(int3 hit, int k, texture3d<uint> src, texture3d<float> emission, texture3d<float> small,
-                    texture3d<float> sunEmission) {
+                    texture3d<float> sunEmission, float sunGain) {
     int n = int(emission.get_width());
     int3 c = clamp(hit / k, 0, n - 1);
-    float3 bounce = sunEmission.read(uint3(c)).rgb;
+    float3 bounce = sunGain * sunEmission.read(uint3(c)).rgb;
     if (small.read(uint3(c)).r > 0.5 || (src.read(uint3(hit)).r & 128) == 0) return bounce;
     float3 own = emission.read(uint3(c)).rgb, best = own;
     if (any(own > 0)) return own + bounce;
@@ -342,7 +344,8 @@ float sunShadow(float3 p, float3 nr, float3 L, float cosR, float4 S, depth2d<flo
 
 float4 fineNear(float3 o, float3 nr, int K, thread uint& st, texture3d<uint> fine, texture3d<uint> mask,
                 texture3d<uint> coarse, int k,
-                texture3d<uint> src, texture3d<float> emission, texture3d<float> small, texture3d<float> sunEmission) {
+                texture3d<uint> src, texture3d<float> emission, texture3d<float> small, texture3d<float> sunEmission,
+                float sunGain) {
     float3 a = (o + 1.5 / float(k) * nr) * float(k);
     float3 t = normalize(cross(nr, abs(nr.x) < 0.9 ? float3(1, 0, 0) : float3(0, 1, 0)));
     float3 b = cross(nr, t);
@@ -356,7 +359,7 @@ float4 fineNear(float3 o, float3 nr, int K, thread uint& st, texture3d<uint> fin
         float3 d = r * cos(phi) * t + r * sin(phi) * b + sqrt(max(1 - u1, 0.0)) * nr;
         int3 hit = fineHit(a, d, 4.0 * float(k), fine, mask, coarse);
         if (hit.x < 0) escaped += 1;
-        else emit += fineEmission(hit, k, src, emission, small, sunEmission);
+        else emit += fineEmission(hit, k, src, emission, small, sunEmission, sunGain);
     }
     return float4(emit * M_PI_F / float(K), escaped / float(K));
 }
@@ -927,7 +930,7 @@ kernel void traceNear(constant Uniforms& u [[buffer(0)]], device const float* fa
     uint st = pcg(px.x + 8192 * px.y + pcg(uint(u.seed)));
     // On the fine grid the rays start from the mesh point itself, as mesh_picture's do, and follow the pieces'
     // fine shapes. Without one they start from the snapped point on the room's own grid, so shadows are voxel-shaped.
-    float4 near = u.fine > 0 ? fineNear(P.xyz, nr, K, st, fine, fineMask, fineCoarse, u.fine, fineSource, emission, small, sunEmission)
+    float4 near = u.fine > 0 ? fineNear(P.xyz, nr, K, st, fine, fineMask, fineCoarse, u.fine, fineSource, emission, small, sunEmission, float(u.sunHits))
                              : nearField(q, nr, K, st, albedo, emission, small, int(u.n));
     float4 direct = 0;
     // The contact trial for a full model, which already learned the near field's light, keeps only the visibility.

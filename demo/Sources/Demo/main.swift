@@ -250,6 +250,7 @@ if offscreen {
     if let p = arg("--dump-scene") {
         let (e, a) = r.scene.voxelize()
         write((e + a).flatMap { [$0.x, $0.y, $0.z, $0.w] }, p)
+        print("model scale \(r.modelScale(r.scale)), for export.py check --scale")
     }
     if let p = arg("--dump-hits") { write(r.dump(mode: 1, width: 960, height: 720), p) }
     if let p = arg("--dump-E") { write(r.dump(mode: 2, width: 960, height: 720), p) }
