@@ -72,9 +72,9 @@ Two tricks make the training data cheap.
 
 Training is still early. After a 40,000-step training run of about two hours, the model lights rooms it has never seen, and it follows their colors. The indirect-light model cut the error by three to six times on almost every test set.
 
-![Left: the exact cascade on the living room. Right: the indirect-light model in the live app, from the same camera. The shadow under the table is kept, a little softer, and the light is about a quarter brighter. The outside of the lamp shade shows bright patches](docs/cascade_vs_model.png)
+![Left: the exact cascade on the living room. Right: the indirect-light model in the live app, from the same camera. The shadow under the table is kept, softer and lighter, and the light is about an eighth brighter. A faceted dark wedge shows on the lamp shade's right side](docs/cascade_vs_model.png)
 
-The picture above puts the live app next to the exact cascade on the living room, a room the model never trained on. Both panels use the same camera and the same surface colors. The only difference between them is the light. The app's picture has a relative L1 error of 0.41 against the cascade and comes out 26% brighter. The bright patches on the outside of the lamp shade are an artifact of the app that has not been tracked down yet.
+The picture above puts the live app next to the exact cascade on the living room, a room the model never trained on. Both panels use the same camera and the same surface colors. The only difference between them is the light. The app's picture has a relative L1 error of 0.34 against the cascade and comes out 13% brighter. The faceted dark wedge on the right side of the lamp shade comes from the network's part of the light and is still open.
 
 | Test set | Indirect-light model | Far-field model | Per-channel model |
 | --- | --- | --- | --- |
