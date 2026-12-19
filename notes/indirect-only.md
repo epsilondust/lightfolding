@@ -420,3 +420,19 @@ The floor's lost light is back. Traced direct light now carries most of the floo
 ## Summary
 
 Tracing all direct light and learning only the far bounce cuts error by three to five times on every tier except the hero room. It also brings back Cornell's floor and the coffee table's shadow. What remains is an overshoot in the learned far part: it is 1.2 to 1.8 times too large on Cornell, and the hero room is 15% too bright. The never-trained tier also crept up over the last 7,000 steps.
+
+## The lamp shade's patches (Dec 19)
+
+With `weights_indirect`, the outside of the pendant shade showed bright, blotchy patches. `--no-indirect` kept them and `--no-direct` removed them, so they were direct light. Skipping the bulb in the light sampler removed them too, so they were the bulb's light.
+
+The bulb's room voxels (2×2×2) are bigger than its mesh. Their bottom corners hang out past the shade's rim. Shadow rays from the shade's outside aimed at those face points and reached them through open air, which `FineLightGrid` counted as reaching the light. A test from the face point to the light's center didn't help, because the center is visible from below the rim, through the opening.
+
+Now a shadow ray reaches a light only if the first fine voxel it hits emits, looking up to a voxel past the face. On the fine grid the light is its emitting fine voxels, the bulb's mesh or the window's glass. Results:
+
+- The shade's outside is smooth.
+- The window's direct light is unchanged.
+- The bulb's direct light into the room is 29% lower: the share of its room voxels' faces that its mesh doesn't cover. Over the README view, direct light drops 6% outside the lamp, and the glow drops 4%.
+- `export.py check` still matches (0.0001 with the sun, 0.0002 without), and `weights_far` is unchanged.
+- Frame times hold: 12.6 ms still, 21.9 ms drag, 16.2 ms scene change.
+
+A faceted dark wedge on the shade's right side remains. It is in the indirect part and was there before.

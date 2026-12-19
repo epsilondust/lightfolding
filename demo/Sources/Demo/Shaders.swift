@@ -400,16 +400,20 @@ struct FineGrid {
     bool blocked(float3 x, float3 d, float len) const { return fineHit(x * float(k), d, len * float(k), fine, mask, coarse).x >= 0; }
 };
 
-// FineGrid for shadow rays to an indirect model's lights. A ray that hits an emitting fine voxel has reached a light:
-// a window's glass and a bulb's own fine voxels sit in front of the room voxel's face the ray aims at, and would
-// otherwise block the light they belong to. sunVisible treats them the same way.
+// FineGrid for shadow rays to an indirect model's lights. On the fine grid a light is its emitting fine voxels, a
+// window's glass or a bulb's mesh, not the room voxels' faces the rays aim at. So a ray reaches the light only if the
+// first fine voxel it hits emits. It looks up to a voxel past the face, since a bulb's mesh sits inside its room
+// voxels. A ray that reaches the face through air alone is blocked. A bulb's room voxels are bigger than its mesh:
+// their corners poke out past a lamp shade's rim, and rays from the shade's outside reached them and lit it in
+// patches. The bulb's light into the room is about 30% lower for it, the share of its room voxels' faces that the
+// mesh doesn't cover. sunVisible lets the sun through emitting fine voxels the same way.
 struct FineLightGrid {
     texture3d<uint> fine, mask, coarse, src;
     int k;
     float start;
     bool blocked(float3 x, float3 d, float len) const {
-        int3 hit = fineHit(x * float(k), d, len * float(k), fine, mask, coarse);
-        return hit.x >= 0 && (src.read(uint3(hit)).r & 128) == 0;
+        int3 hit = fineHit(x * float(k), d, (len + 1) * float(k), fine, mask, coarse);
+        return hit.x < 0 || (src.read(uint3(hit)).r & 128) == 0;
     }
 };
 
